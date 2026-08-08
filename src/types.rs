@@ -93,6 +93,42 @@ pub struct PdfRect {
     pub page: u32,
 }
 
+/// Stable, pre-Markdown evidence for one detected table.
+#[derive(Debug, Clone)]
+pub struct StructuredTable {
+    /// Detection strategy that supplied the table (`tagged`, `line`, `rect`, or `heuristic`).
+    pub basis: String,
+    pub columns: Vec<f32>,
+    pub rows: Vec<f32>,
+    pub cells: Vec<Vec<String>>,
+    /// Indices into the containing page's `items` array.
+    pub item_indices: Vec<u32>,
+}
+
+/// Stable, pre-Markdown evidence for one PDF page.
+#[derive(Debug, Clone)]
+pub struct StructuredPage {
+    /// 0-indexed page number.
+    pub page: u32,
+    /// Visible CropBox (or MediaBox) as `[x0, y0, x1, y1]` in PDF points.
+    pub page_box: Option<[f32; 4]>,
+    pub rotation: i32,
+    pub needs_ocr: bool,
+    pub ocr_reasons: Vec<String>,
+    pub items: Vec<TextItem>,
+    pub rects: Vec<PdfRect>,
+    pub lines: Vec<PdfLine>,
+    /// MCID and resolved tagged-PDF role for this page.
+    pub tagged_roles: Vec<(i64, String)>,
+    pub tables: Vec<StructuredTable>,
+}
+
+/// Structured extraction result. Markdown is deliberately not the source of these fields.
+#[derive(Debug, Clone)]
+pub struct StructuredPagesResult {
+    pub pages: Vec<StructuredPage>,
+}
+
 /// A text item with position information
 #[derive(Debug, Clone)]
 pub struct TextItem {

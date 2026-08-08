@@ -14,6 +14,7 @@ import {
   detectVectorGridInRegion,
   extractPagesMarkdown,
   extractPagesMarkdownAsync,
+  extractStructuredPages,
 } from './index.js';
 
 const fixture = readFileSync('../tests/fixtures/thermo-freon12.pdf');
@@ -124,6 +125,18 @@ assert.ok(page1Elements.every(e => e.page === 1));
 // untagged PDFs yield an empty array
 assert.deepEqual(extractStructureElements(fixture), []);
 console.log('  extractStructureElements: OK');
+
+// --- extractStructuredPages ---
+console.log('Testing extractStructuredPages...');
+const tableFixture = readFileSync('../tests/fixtures/forecast_table_chart.pdf');
+const structured = extractStructuredPages(tableFixture);
+assert.ok(structured.pages.length > 0);
+assert.ok(structured.pages[0].pageBox.length === 4);
+assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].tables.length > 0);
+assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
+assert.ok('mcid' in structured.pages[0].items[0]);
+console.log('  extractStructuredPages: OK');
 
 // --- extractTextInRegions ---
 console.log('Testing extractTextInRegions...');
