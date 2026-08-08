@@ -57,7 +57,10 @@ pub use markdown::{
     to_markdown_from_items_with_rects_and_page_count, MarkdownOptions, MarkdownProfile,
 };
 pub use process_mode::ProcessMode;
-pub use types::{LayoutComplexity, PdfLine, PdfRect, TextItem};
+pub use types::{
+    LayoutComplexity, PdfLine, PdfRect, StructuredPage, StructuredPagesResult, StructuredTable,
+    TextItem,
+};
 
 use lopdf::Document;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -641,6 +644,141 @@ pub fn extract_pages_markdown_mem(
         ocr_reasons_by_page: page_ocr_reasons_vec(ocr_reasons_by_page),
         is_complex: complexity.is_complex,
     })
+}
+
+/// Extract the native evidence used before Markdown rendering.
+///
+/// This is intentionally a lower-level contract: callers receive positioned
+/// source items, vector geometry, tagged-PDF roles, OCR findings, and detected
+/// table grids without parsing the Markdown representation back into shape.
+pub fn extract_structured_pages_mem(
+    buffer: &[u8],
+    pages: Option<&[u32]>,
+) -> Result<StructuredPagesResult, PdfError> {
+    validate_pdf_bytes(buffer)?;
+    let (doc, page_count) = load_document_from_mem(buffer)?;
+    let font_cmaps = FontCMaps::from_doc(&doc);
+    let ((all_items, all_rects, all_lines), _, _) =
+        extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
+    let markdown_result = extract_pages_markdown_mem(buffer, pages)?;
+    let page_ids = doc.get_pages();
+    let struct_tree = structure_tree::StructTree::from_doc(&doc);
+    let roles = struct_tree
+        .as_ref()
+        .map(|tree| tree.mcid_to_roles(&page_ids))
+        .unwrap_or_default();
+    let struct_tables = struct_tree
+        .as_ref()
+        .map(|tree| tree.extract_tables(&page_ids))
+        .unwrap_or_default();
+
+    let mut result = Vec::with_capacity(markdown_result.pages.len());
+    for page_result in markdown_result.pages {
+        let page_1idx = page_result.page + 1;
+        if page_1idx > page_count {
+            result.push(StructuredPage {
+                page: page_result.page,
+                page_box: None,
+                rotation: 0,
+                needs_ocr: page_result.needs_ocr,
+                ocr_reasons: page_result.ocr_reason.into_iter().collect(),
+                items: Vec::new(),
+                rects: Vec::new(),
+                lines: Vec::new(),
+                tagged_roles: Vec::new(),
+                tables: Vec::new(),
+            });
+            continue;
+        }
+
+        let items: Vec<TextItem> = all_items
+            .iter()
+            .filter(|item| item.page == page_1idx)
+            .cloned()
+            .collect();
+        let rects: Vec<PdfRect> = all_rects
+            .iter()
+            .filter(|rect| rect.page == page_1idx)
+            .cloned()
+            .collect();
+        let lines: Vec<PdfLine> = all_lines
+            .iter()
+            .filter(|line| line.page == page_1idx)
+            .cloned()
+            .collect();
+
+        // Mirror the semantic detector priority. This vertical slice exposes
+        // complete tables from one winning basis; interleaved prose/table
+        // blocks remain a later API extension.
+        let tagged = tables::detect_tables_from_struct_tree(&items, &struct_tables, page_1idx);
+        let (rect_detected, _) = tables::detect_tables_from_rects(&items, &rects, page_1idx);
+        let line_detected = tables::detect_tables_from_lines(&items, &lines, page_1idx);
+        let base_size =
+            markdown::analysis::calculate_font_stats_from_items(&items).most_common_size;
+        let heuristic = tables::detect_tables_with_page_width(
+            &items,
+            base_size,
+            false,
+            tables::content_width(&items),
+        );
+        let (basis, detected) = if !tagged.is_empty() {
+            ("tagged", tagged)
+        } else if !rect_detected.is_empty() {
+            ("rect", rect_detected)
+        } else if !line_detected.is_empty() {
+            ("line", line_detected)
+        } else {
+            ("heuristic", heuristic)
+        };
+        let tables = detected
+            .into_iter()
+            .filter(|table| table.kind == tables::TableKind::Data)
+            .map(|table| StructuredTable {
+                basis: basis.to_string(),
+                columns: table.columns,
+                rows: table.rows,
+                cells: table.cells,
+                item_indices: table
+                    .item_indices
+                    .into_iter()
+                    .map(|index| index as u32)
+                    .collect(),
+            })
+            .collect();
+
+        let page_box = page_ids
+            .get(&page_1idx)
+            .and_then(|&id| extractor::get_page_box(&doc, id))
+            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+        let rotation = page_ids
+            .get(&page_1idx)
+            .and_then(|&id| doc.get_dictionary(id).ok())
+            .and_then(|dict| dict.get(b"Rotate").ok())
+            .and_then(|value| value.as_i64().ok())
+            .unwrap_or(0) as i32;
+        let mut tagged_roles: Vec<(i64, String)> = roles
+            .get(&page_1idx)
+            .into_iter()
+            .flat_map(|page_roles| page_roles.iter())
+            .map(|(&mcid, role)| (mcid, format!("{role:?}")))
+            .collect();
+        tagged_roles.sort_by_key(|(mcid, _)| *mcid);
+
+        result.push(StructuredPage {
+            page: page_result.page,
+            page_box,
+            rotation,
+            needs_ocr: page_result.needs_ocr,
+            ocr_reasons: page_result.ocr_reason.into_iter().collect(),
+            items,
+            rects,
+            lines,
+            tagged_roles,
+            tables,
+        });
+    }
+
+    Ok(StructuredPagesResult { pages: result })
 }
 
 /// Path-based wrapper for [`extract_pages_markdown_mem`].

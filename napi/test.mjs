@@ -9,6 +9,7 @@ import {
   extractTextInRegions,
   detectVectorGridInRegion,
   extractPagesMarkdown,
+  extractStructuredPages,
 } from './index.js';
 
 const fixture = readFileSync('../tests/fixtures/thermo-freon12.pdf');
@@ -78,6 +79,18 @@ const page1Items = extractTextWithPositions(fixture, [1]);
 assert.ok(page1Items.length > 0);
 assert.ok(page1Items.every(i => i.page === 1));
 console.log('  extractTextWithPositions with pages: OK');
+
+// --- extractStructuredPages ---
+console.log('Testing extractStructuredPages...');
+const tableFixture = readFileSync('../tests/fixtures/forecast_table_chart.pdf');
+const structured = extractStructuredPages(tableFixture);
+assert.ok(structured.pages.length > 0);
+assert.ok(structured.pages[0].pageBox.length === 4);
+assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].tables.length > 0);
+assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
+assert.ok('mcid' in structured.pages[0].items[0]);
+console.log('  extractStructuredPages: OK');
 
 // --- extractTextInRegions ---
 console.log('Testing extractTextInRegions...');

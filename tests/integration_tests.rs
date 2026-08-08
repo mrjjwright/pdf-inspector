@@ -6,11 +6,11 @@ use pdf_inspector::types::ItemType;
 use pdf_inspector::types::TextLine;
 use pdf_inspector::{
     detect_pdf_type, detect_vector_grid_in_region_mem, extract_pages_markdown,
-    extract_pages_markdown_mem, extract_tables_in_regions_mem, extract_text,
-    extract_text_in_regions_mem, extract_text_with_positions, extract_text_with_positions_mem,
-    process_pdf_mem, process_pdf_mem_with_options, process_pdf_with_options, to_markdown,
-    to_markdown_from_items_with_rects_and_page_count, MarkdownOptions, PdfError, PdfOptions,
-    PdfType, TextItem,
+    extract_pages_markdown_mem, extract_structured_pages_mem, extract_tables_in_regions_mem,
+    extract_text, extract_text_in_regions_mem, extract_text_with_positions,
+    extract_text_with_positions_mem, process_pdf_mem, process_pdf_mem_with_options,
+    process_pdf_with_options, to_markdown, to_markdown_from_items_with_rects_and_page_count,
+    MarkdownOptions, PdfError, PdfOptions, PdfType, TextItem,
 };
 use std::collections::HashSet;
 
@@ -79,6 +79,56 @@ fn make_text_pdf(content: &str, media_box: &str) -> Vec<u8> {
     );
 
     pdf
+}
+
+#[test]
+fn test_structured_pages_exposes_native_table_evidence() {
+    let buf = std::fs::read("tests/fixtures/forecast_table_chart.pdf").unwrap();
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let page = &result.pages[0];
+
+    assert_eq!(page.page, 0);
+    assert!(page.page_box.is_some());
+    assert!(!page.items.is_empty());
+    assert!(
+        !page.tables.is_empty(),
+        "table evidence must survive before Markdown"
+    );
+    let table = &page.tables[0];
+    assert!(!table.cells.is_empty());
+    assert!(!table.item_indices.is_empty());
+    assert!(table
+        .item_indices
+        .iter()
+        .all(|&i| (i as usize) < page.items.len()));
+}
+
+#[test]
+fn test_structured_pages_exposes_mcid_and_tag_role() {
+    let buf = std::fs::read("tests/fixtures/firecrawl_docs_tagged.pdf").unwrap();
+    let result = extract_structured_pages_mem(&buf, Some(&[0])).expect("structured extraction");
+    let page = &result.pages[0];
+    assert!(page.items.iter().any(|item| item.mcid.is_some()));
+    assert!(!page.tagged_roles.is_empty());
+}
+
+#[test]
+fn test_structured_pages_preserves_formula_text() {
+    let buf = make_text_pdf(
+        "BT /F1 12 Tf 72 720 Td (CO) Tj /F1 8 Tf 0 -3 Td (2) Tj ET",
+        "0 0 612 792",
+    );
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let text = result.pages[0]
+        .items
+        .iter()
+        .map(|item| item.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("CO") && text.contains('2'),
+        "formula characters must survive: {text}"
+    );
 }
 
 fn make_recurring_contextual_folio_pdf() -> Vec<u8> {

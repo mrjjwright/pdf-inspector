@@ -89,6 +89,58 @@ pub struct TextItem {
     pub item_type: ItemType,
     /// URL for link items, `None` for other types.
     pub link_url: Option<String>,
+    /// Marked Content ID linking this item to tagged-PDF structure.
+    pub mcid: Option<i64>,
+}
+
+#[napi(object)]
+pub struct PdfRectJs {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[napi(object)]
+pub struct PdfLineJs {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+#[napi(object)]
+pub struct TaggedRoleJs {
+    pub mcid: i64,
+    pub role: String,
+}
+
+#[napi(object)]
+pub struct StructuredTableJs {
+    pub basis: String,
+    pub columns: Vec<f64>,
+    pub rows: Vec<f64>,
+    pub cells: Vec<Vec<String>>,
+    pub item_indices: Vec<u32>,
+}
+
+#[napi(object)]
+pub struct StructuredPageJs {
+    pub page: u32,
+    pub page_box: Option<Vec<f64>>,
+    pub rotation: i32,
+    pub needs_ocr: bool,
+    pub ocr_reasons: Vec<String>,
+    pub items: Vec<TextItem>,
+    pub rects: Vec<PdfRectJs>,
+    pub lines: Vec<PdfLineJs>,
+    pub tagged_roles: Vec<TaggedRoleJs>,
+    pub tables: Vec<StructuredTableJs>,
+}
+
+#[napi(object)]
+pub struct StructuredPagesResultJs {
+    pub pages: Vec<StructuredPageJs>,
 }
 
 /// A page's regions for text extraction: (page_index_0based, bboxes).
@@ -153,9 +205,7 @@ fn to_napi_result(r: pdf_inspector::PdfProcessResult) -> PdfResult {
     }
 }
 
-fn to_napi_page_ocr_reasons(
-    reasons: Vec<pdf_inspector::PageOcrReasons>,
-) -> Vec<PageOcrReasons> {
+fn to_napi_page_ocr_reasons(reasons: Vec<pdf_inspector::PageOcrReasons>) -> Vec<PageOcrReasons> {
     reasons
         .into_iter()
         .map(|reason| PageOcrReasons {
@@ -171,6 +221,27 @@ fn convert_item_type(t: &pdf_inspector::types::ItemType) -> (ItemType, Option<St
         pdf_inspector::types::ItemType::Image => (ItemType::Image, None),
         pdf_inspector::types::ItemType::Link(url) => (ItemType::Link, Some(url.clone())),
         pdf_inspector::types::ItemType::FormField => (ItemType::FormField, None),
+    }
+}
+
+fn to_napi_text_item(item: pdf_inspector::TextItem) -> TextItem {
+    let (item_type, link_url) = convert_item_type(&item.item_type);
+    TextItem {
+        text: item.text,
+        x: item.x as f64,
+        y: item.y as f64,
+        width: item.width as f64,
+        height: item.height as f64,
+        font: item.font,
+        font_size: item.font_size as f64,
+        page: item.page,
+        is_bold: item.is_bold,
+        is_italic: item.is_italic,
+        is_underline: item.is_underline,
+        is_strikeout: item.is_strikeout,
+        item_type,
+        link_url,
+        mcid: item.mcid,
     }
 }
 
@@ -281,28 +352,72 @@ pub fn extract_text_with_positions(
                 .map_err(|e| to_napi_err(e, "extract_text_with_positions"))?,
         };
 
-        Ok(items
-            .into_iter()
-            .map(|item| {
-                let (item_type, link_url) = convert_item_type(&item.item_type);
-                TextItem {
-                    text: item.text,
-                    x: item.x as f64,
-                    y: item.y as f64,
-                    width: item.width as f64,
-                    height: item.height as f64,
-                    font: item.font,
-                    font_size: item.font_size as f64,
-                    page: item.page,
-                    is_bold: item.is_bold,
-                    is_italic: item.is_italic,
-                    is_underline: item.is_underline,
-                    is_strikeout: item.is_strikeout,
-                    item_type,
-                    link_url,
-                }
-            })
-            .collect())
+        Ok(items.into_iter().map(to_napi_text_item).collect())
+    })
+}
+
+/// Extract native structured evidence before Markdown flattening.
+#[napi]
+pub fn extract_structured_pages(
+    buffer: Buffer,
+    pages: Option<Vec<u32>>,
+) -> Result<StructuredPagesResultJs> {
+    let bytes = buffer.to_vec();
+    catch_panic("extract_structured_pages", move || {
+        let result = pdf_inspector::extract_structured_pages_mem(&bytes, pages.as_deref())
+            .map_err(|e| to_napi_err(e, "extract_structured_pages"))?;
+        Ok(StructuredPagesResultJs {
+            pages: result
+                .pages
+                .into_iter()
+                .map(|page| StructuredPageJs {
+                    page: page.page,
+                    page_box: page
+                        .page_box
+                        .map(|v| v.into_iter().map(f64::from).collect()),
+                    rotation: page.rotation,
+                    needs_ocr: page.needs_ocr,
+                    ocr_reasons: page.ocr_reasons,
+                    items: page.items.into_iter().map(to_napi_text_item).collect(),
+                    rects: page
+                        .rects
+                        .into_iter()
+                        .map(|r| PdfRectJs {
+                            x: r.x as f64,
+                            y: r.y as f64,
+                            width: r.width as f64,
+                            height: r.height as f64,
+                        })
+                        .collect(),
+                    lines: page
+                        .lines
+                        .into_iter()
+                        .map(|l| PdfLineJs {
+                            x1: l.x1 as f64,
+                            y1: l.y1 as f64,
+                            x2: l.x2 as f64,
+                            y2: l.y2 as f64,
+                        })
+                        .collect(),
+                    tagged_roles: page
+                        .tagged_roles
+                        .into_iter()
+                        .map(|(mcid, role)| TaggedRoleJs { mcid, role })
+                        .collect(),
+                    tables: page
+                        .tables
+                        .into_iter()
+                        .map(|table| StructuredTableJs {
+                            basis: table.basis,
+                            columns: table.columns.into_iter().map(f64::from).collect(),
+                            rows: table.rows.into_iter().map(f64::from).collect(),
+                            cells: table.cells,
+                            item_indices: table.item_indices,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
     })
 }
 
