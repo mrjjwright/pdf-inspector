@@ -704,6 +704,7 @@ mod tests {
             width,
             height: font_size,
             font: "F1".to_string(),
+            font_resource: "F1".to_string(),
             font_size,
             page: 1,
             is_bold: false,
@@ -712,6 +713,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -733,6 +735,7 @@ mod tests {
             width,
             height,
             page: 1,
+            ..Default::default()
         }
     }
 
@@ -743,6 +746,7 @@ mod tests {
             width,
             height: 0.8,
             page: 1,
+            ..Default::default()
         }
     }
 
@@ -857,6 +861,7 @@ mod tests {
                 width: 2.0,
                 height: 14.0,
                 page: 1,
+                ..Default::default()
             },
         ];
 
@@ -876,6 +881,7 @@ mod tests {
                 width: 100.0,
                 height: 20.0,
                 page: 1,
+                ..Default::default()
             },
         ];
 
@@ -1006,6 +1012,7 @@ mod tests {
             width: -60.0,
             height: 0.8,
             page: 1,
+            ..Default::default()
         }];
         mark_underlined_items(&mut items, &rects, &[], 1);
         assert!(items[0].is_underline);
@@ -1022,6 +1029,7 @@ mod tests {
             width: 80.0,
             height: -14.0,
             page: 1,
+            ..Default::default()
         }];
         mark_underlined_items(&mut items, &rects, &[], 1);
         assert!(!items[0].is_underline);
@@ -1037,6 +1045,7 @@ mod tests {
             width: 80.0,
             height: 14.0,
             page: 1,
+            ..Default::default()
         }];
         mark_underlined_items(&mut items, &rects, &[], 1);
         assert!(!items[0].is_underline);

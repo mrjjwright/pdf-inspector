@@ -73,6 +73,17 @@ pub struct LayoutComplexity {
     pub pages_with_columns: Vec<u32>,
 }
 
+/// A device RGB colour with components in `0.0..=1.0`.
+///
+/// Colours set with `g`/`k`/`sc`/`scn` are converted to RGB at the point the
+/// operator is read, so consumers only ever see one colour model.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rgb {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
 /// A line segment from PDF path operators (`m`/`l`/`S`).
 #[derive(Debug, Clone)]
 pub struct PdfLine {
@@ -84,12 +95,48 @@ pub struct PdfLine {
 }
 
 /// A rectangle from a PDF `re` operator (cell boundary, border, etc.)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PdfRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    pub page: u32,
+    /// Non-stroking (fill) colour in effect when the path was painted with a
+    /// fill operator (`f`/`F`/`f*`/`B`/`b`). `None` when the path was never
+    /// filled or the colour could not be resolved to RGB (patterns, unknown
+    /// colour spaces).
+    pub fill_color: Option<Rgb>,
+    /// Stroking colour in effect when the path was painted with a stroke
+    /// operator (`S`/`s`/`B`/`b`). `None` when the path was never stroked or
+    /// the colour could not be resolved to RGB.
+    pub stroke_color: Option<Rgb>,
+}
+
+/// One painted placement of an Image XObject on a page.
+///
+/// An image painted twice produces two entries with the same `xref` and
+/// different rects; the pixel and byte fields describe the shared XObject.
+#[derive(Debug, Clone)]
+pub struct PdfImage {
+    /// Object number of the Image XObject stream (the PDF cross-reference id).
+    pub xref: u32,
+    /// Left edge of the placement in PDF points, origin at the page bottom-left.
+    pub x: f32,
+    /// Bottom edge of the placement in PDF points, origin at the page bottom-left.
+    pub y: f32,
+    /// Placement width in PDF points (the axis-aligned bounds of the painted
+    /// unit square under the CTM, so a rotated image reports its bounding box).
+    pub width: f32,
+    /// Placement height in PDF points.
+    pub height: f32,
+    /// `/Width` from the image dictionary: the source raster's pixel width.
+    pub pixel_width: u32,
+    /// `/Height` from the image dictionary: the source raster's pixel height.
+    pub pixel_height: u32,
+    /// Length of the image stream as stored, still in its `/Filter` encoding.
+    pub byte_length: u64,
+    /// Page number (1-indexed).
     pub page: u32,
 }
 
@@ -118,6 +165,8 @@ pub struct StructuredPage {
     pub items: Vec<TextItem>,
     pub rects: Vec<PdfRect>,
     pub lines: Vec<PdfLine>,
+    /// Every Image XObject placement painted on the page, in paint order.
+    pub images: Vec<PdfImage>,
     /// MCID and resolved tagged-PDF role for this page.
     pub tagged_roles: Vec<(i64, String)>,
     pub tables: Vec<StructuredTable>,
@@ -130,7 +179,7 @@ pub struct StructuredPagesResult {
 }
 
 /// A text item with position information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TextItem {
     /// The text content
     pub text: String,
@@ -142,8 +191,15 @@ pub struct TextItem {
     pub width: f32,
     /// Height (approximated from font size)
     pub height: f32,
-    /// Font name
+    /// Resolved PostScript font name from the font dictionary's `BaseFont`,
+    /// with any 6-uppercase-letter subset prefix stripped
+    /// (`ABCDEF+Helvetica-Bold` → `Helvetica-Bold`). Falls back to the page
+    /// resource id when the font dictionary has no `BaseFont`.
     pub font: String,
+    /// The page (or Form XObject) resource id the `Tf` operator named, such as
+    /// `F1` or `C2_0`. Per-resource-dictionary and meaningless outside the page
+    /// it came from, but some producer heuristics key on the naming convention.
+    pub font_resource: String,
     /// Font size
     pub font_size: f32,
     /// Page number (1-indexed)
@@ -165,6 +221,10 @@ pub struct TextItem {
     /// Marked Content ID from the content stream's BDC/BMC operator.
     /// Used to link this item to the PDF structure tree for tagged PDFs.
     pub mcid: Option<i64>,
+    /// Colour the glyphs paint with: the non-stroking colour, or the stroking
+    /// colour for stroke-only text render modes (`Tr 1`/`Tr 5`). `None` when
+    /// the colour could not be resolved to RGB.
+    pub color: Option<Rgb>,
 }
 
 /// A line of text (grouped text items)
@@ -376,6 +436,7 @@ mod formatting_tests {
             width,
             height: 12.0,
             font: "F1".to_string(),
+            font_resource: "F1".to_string(),
             font_size: 12.0,
             page: 1,
             is_bold: false,
@@ -384,6 +445,7 @@ mod formatting_tests {
             is_strikeout: strikeout,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 

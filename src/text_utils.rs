@@ -678,7 +678,8 @@ pub(crate) fn should_join_items(
         let is_cjk =
             prev_last_char.is_some_and(is_cjk_char) || curr_first_char.is_some_and(is_cjk_char);
 
-        if !is_cjk && gap >= 0.0 && gap < font_size * 0.01 && is_cid_font(&prev_item.font) {
+        if !is_cjk && gap >= 0.0 && gap < font_size * 0.01 && is_cid_font(&prev_item.font_resource)
+        {
             let prev_word_count = prev_item.text.split_whitespace().count();
 
             if prev_word_count >= 3 {
@@ -970,6 +971,7 @@ mod tests {
             width,
             height: font_size,
             font: "TestFont".to_string(),
+            font_resource: "TestFont".to_string(),
             font_size,
             page: 1,
             is_bold: false,
@@ -978,6 +980,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -1091,6 +1094,7 @@ mod tests {
                 width: w,
                 height: fs,
                 font: "TestFont".to_string(),
+                font_resource: "TestFont".to_string(),
                 font_size: fs,
                 page: 1,
                 is_bold: false,
@@ -1099,6 +1103,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             });
             // Alternate between letter-gap and word-gap to create bimodal distribution
             x += w + if wi % 3 == 2 { word_gap } else { letter_gap };
@@ -1169,6 +1174,7 @@ mod tests {
             width,
             height: font_size,
             font: "TestFont".to_string(),
+            font_resource: "TestFont".to_string(),
             font_size,
             page: 1,
             is_bold: false,
@@ -1177,6 +1183,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 

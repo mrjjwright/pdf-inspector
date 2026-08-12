@@ -3,21 +3,22 @@
 use super::fonts::descriptor_style_flags;
 use crate::text_utils::{effective_font_size, expand_ligatures, is_bold_font, is_italic_font};
 use crate::tounicode::FontCMaps;
-use crate::types::{ItemType, TextItem};
+use crate::types::{ItemType, Rgb, TextItem};
 use lopdf::{Document, Encoding, Object, ObjectId};
 use std::collections::HashMap;
 
+use super::content_stream::{cmyk_rgb, components_rgb, gray_rgb};
 use super::fonts::{
     build_font_encodings, build_font_widths, build_type3_scales, compute_string_width_ts,
-    extract_text_from_operand, get_font_file2_obj_num, get_operand_bytes, CMapDecisionCache,
-    FontStyleCache,
+    extract_text_from_operand, get_font_file2_obj_num, get_operand_bytes, strip_subset_prefix,
+    CMapDecisionCache, FontStyleCache,
 };
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
 
 const MAX_FORM_XOBJECT_DEPTH: u8 = 5;
 
 pub(crate) enum XObjectType {
-    Image,
+    Image(ObjectId),
     Form(ObjectId),
 }
 
@@ -95,7 +96,7 @@ fn collect_xobjects_from_dict(
                         if let Ok(subtype) = stream.dict.get(b"Subtype") {
                             if let Ok(subtype_name) = subtype.as_name() {
                                 if subtype_name == b"Image" {
-                                    xobject_types.insert(name_str, XObjectType::Image);
+                                    xobject_types.insert(name_str, XObjectType::Image(obj_ref));
                                 } else if subtype_name == b"Form" {
                                     xobject_types.insert(name_str, XObjectType::Form(obj_ref));
                                 }
@@ -106,6 +107,163 @@ fn collect_xobjects_from_dict(
             }
         }
     }
+}
+
+/// Read the `Matrix` entry of a Form XObject dictionary, defaulting to identity.
+fn form_matrix(form_dict: &lopdf::Dictionary) -> [f32; 6] {
+    let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let Ok(Object::Array(arr)) = form_dict.get(b"Matrix") else {
+        return identity;
+    };
+    if arr.len() < 6 {
+        return identity;
+    }
+    let mut m = identity;
+    for (i, v) in arr.iter().take(6).enumerate() {
+        m[i] = get_number(v).unwrap_or(identity[i]);
+    }
+    m
+}
+
+/// Every Image XObject placement painted on one page, in paint order.
+///
+/// Walks the same `q`/`Q`/`cm`/`Do` state machine the text extractor uses, so
+/// a placement rect here matches the `[Image: …]` placeholder item the text
+/// pipeline emits for the same `Do`. Images painted inside Form XObjects are
+/// reported in page coordinates, with the form's own `Matrix` applied.
+/// Inline images (`BI`/`ID`/`EI`) have no cross-reference id and are not listed.
+pub(crate) fn extract_page_images(
+    doc: &Document,
+    page_id: ObjectId,
+    page_num: u32,
+) -> Vec<crate::types::PdfImage> {
+    use lopdf::content::Content;
+
+    let Ok(content_data) = doc.get_page_content(page_id) else {
+        return Vec::new();
+    };
+    let Ok(content) = Content::decode(&content_data) else {
+        return Vec::new();
+    };
+    let xobjects = get_page_xobjects(doc, page_id);
+    let mut images = Vec::new();
+    walk_images(
+        doc,
+        &content,
+        &xobjects,
+        &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        page_num,
+        0,
+        &mut images,
+    );
+    images
+}
+
+fn walk_images(
+    doc: &Document,
+    content: &lopdf::content::Content,
+    xobjects: &HashMap<String, XObjectType>,
+    base_ctm: &[f32; 6],
+    page_num: u32,
+    depth: u8,
+    images: &mut Vec<crate::types::PdfImage>,
+) {
+    use lopdf::content::Content;
+
+    let mut ctm = *base_ctm;
+    let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => ctm_stack.push(ctm),
+            "Q" => {
+                if let Some(saved) = ctm_stack.pop() {
+                    ctm = saved;
+                }
+            }
+            "cm" => {
+                if op.operands.len() >= 6 {
+                    let mut m = [0.0f32; 6];
+                    for (i, operand) in op.operands.iter().take(6).enumerate() {
+                        m[i] = get_number(operand).unwrap_or(0.0);
+                    }
+                    ctm = multiply_matrices(&m, &ctm);
+                }
+            }
+            "Do" => {
+                let Some(Ok(name)) = op.operands.first().map(|o| o.as_name()) else {
+                    continue;
+                };
+                let xobj_name = String::from_utf8_lossy(name).to_string();
+                match xobjects.get(&xobj_name) {
+                    Some(XObjectType::Image(image_id)) => {
+                        if let Some(image) = image_placement(doc, *image_id, &ctm, page_num) {
+                            images.push(image);
+                        }
+                    }
+                    Some(XObjectType::Form(form_id)) => {
+                        if depth >= MAX_FORM_XOBJECT_DEPTH {
+                            continue;
+                        }
+                        let Ok(Object::Stream(stream)) = doc.get_object(*form_id) else {
+                            continue;
+                        };
+                        let data = stream
+                            .decompressed_content()
+                            .unwrap_or_else(|_| stream.content.clone());
+                        let Ok(nested) = Content::decode(&data) else {
+                            continue;
+                        };
+                        let nested_ctm = multiply_matrices(&form_matrix(&stream.dict), &ctm);
+                        walk_images(
+                            doc,
+                            &nested,
+                            &get_form_xobjects(doc, &stream.dict),
+                            &nested_ctm,
+                            page_num,
+                            depth + 1,
+                            images,
+                        );
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Build one placement record from an Image XObject and the CTM painting it.
+fn image_placement(
+    doc: &Document,
+    image_id: ObjectId,
+    ctm: &[f32; 6],
+    page_num: u32,
+) -> Option<crate::types::PdfImage> {
+    let Ok(Object::Stream(stream)) = doc.get_object(image_id) else {
+        return None;
+    };
+    let (x, y, width, height) = image_bbox_from_ctm(ctm);
+    let pixel_of = |key: &[u8]| {
+        stream
+            .dict
+            .get(key)
+            .ok()
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(0)
+            .max(0) as u32
+    };
+    Some(crate::types::PdfImage {
+        xref: image_id.0,
+        x,
+        y,
+        width,
+        height,
+        pixel_width: pixel_of(b"Width"),
+        pixel_height: pixel_of(b"Height"),
+        byte_length: stream.content.len() as u64,
+        page: page_num,
+    })
 }
 
 /// Extract text items from a Form XObject
@@ -223,24 +381,7 @@ fn extract_form_xobject_text_inner(
     let form_xobjects = get_form_xobjects(doc, &stream.dict);
 
     // Apply the Form XObject's own Matrix (if any) to the parent CTM
-    let form_matrix = if let Ok(matrix_obj) = stream.dict.get(b"Matrix") {
-        if let Ok(arr) = matrix_obj.as_array() {
-            if arr.len() >= 6 {
-                let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
-                for (i, v) in arr.iter().take(6).enumerate() {
-                    m[i] = get_number(v).unwrap_or(if i == 0 || i == 3 { 1.0 } else { 0.0 });
-                }
-                m
-            } else {
-                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-            }
-        } else {
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-        }
-    } else {
-        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-    };
-    let base_ctm = multiply_matrices(&form_matrix, parent_ctm);
+    let base_ctm = multiply_matrices(&form_matrix(&stream.dict), parent_ctm);
 
     // Process the content stream
     let mut current_font = String::new();
@@ -248,17 +389,26 @@ fn extract_form_xobject_text_inner(
     let mut text_matrix = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut in_text_block = false;
     let mut fill_is_white = false;
+    // A form XObject inherits the caller's colour, which is not passed in
+    // here, so the colour stays unknown until an operator inside the form
+    // sets it. Reporting an inherited colour we cannot see would be a guess.
+    let mut fill_color: Option<Rgb> = None;
     let mut ctm = base_ctm;
     let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+    let mut color_stack: Vec<Option<Rgb>> = Vec::new();
 
     for op in &content.operations {
         match op.operator.as_str() {
             "q" => {
                 ctm_stack.push(ctm);
+                color_stack.push(fill_color);
             }
             "Q" => {
                 if let Some(saved) = ctm_stack.pop() {
                     ctm = saved;
+                }
+                if let Some(saved_fill) = color_stack.pop() {
+                    fill_color = saved_fill;
                 }
             }
             "cm" => {
@@ -290,7 +440,7 @@ fn extract_form_xobject_text_inner(
                                     items.extend(nested_items);
                                 }
                             }
-                            Some(XObjectType::Image) => {
+                            Some(XObjectType::Image(_)) => {
                                 // Mirror the top-level Image-XObject emission
                                 // in content_stream.rs so figures embedded
                                 // inside Form XObjects (common in print-to-PDF
@@ -303,6 +453,7 @@ fn extract_form_xobject_text_inner(
                                     width,
                                     height,
                                     font: String::new(),
+                                    font_resource: String::new(),
                                     font_size: 0.0,
                                     page: page_num,
                                     is_bold: false,
@@ -311,6 +462,7 @@ fn extract_form_xobject_text_inner(
                                     is_strikeout: false,
                                     item_type: ItemType::Image,
                                     mcid: None,
+                                    color: None,
                                 });
                             }
                             None => {}
@@ -352,6 +504,7 @@ fn extract_form_xobject_text_inner(
             "g" => {
                 if let Some(gray) = op.operands.first().and_then(get_number) {
                     fill_is_white = gray > 0.95;
+                    fill_color = Some(gray_rgb(gray));
                 }
             }
             "rg" => {
@@ -360,6 +513,7 @@ fn extract_form_xobject_text_inner(
                     let g = get_number(&op.operands[1]).unwrap_or(0.0);
                     let b = get_number(&op.operands[2]).unwrap_or(0.0);
                     fill_is_white = r > 0.95 && g > 0.95 && b > 0.95;
+                    fill_color = Some(Rgb { r, g, b });
                 }
             }
             "k" => {
@@ -369,6 +523,7 @@ fn extract_form_xobject_text_inner(
                     let y = get_number(&op.operands[2]).unwrap_or(1.0);
                     let k = get_number(&op.operands[3]).unwrap_or(1.0);
                     fill_is_white = c < 0.05 && m < 0.05 && y < 0.05 && k < 0.05;
+                    fill_color = Some(cmyk_rgb(c, m, y, k));
                 }
             }
             "sc" | "scn" => {
@@ -383,6 +538,7 @@ fn extract_form_xobject_text_inner(
                     }
                     _ => fill_is_white = false,
                 }
+                fill_color = components_rgb(&nums);
             }
             "Tj" => {
                 if in_text_block && !op.operands.is_empty() {
@@ -453,7 +609,8 @@ fn extract_form_xobject_text_inner(
                                 y,
                                 width,
                                 height: rendered_size,
-                                font: current_font.clone(),
+                                font: strip_subset_prefix(base_font).to_string(),
+                                font_resource: current_font.clone(),
                                 font_size: rendered_size,
                                 page: page_num,
                                 is_bold: is_bold_font(base_font) || desc_bold,
@@ -462,6 +619,7 @@ fn extract_form_xobject_text_inner(
                                 is_strikeout: false,
                                 item_type: ItemType::Text,
                                 mcid: None,
+                                color: fill_color,
                             });
                         }
                     }
@@ -608,7 +766,8 @@ fn extract_form_xobject_text_inner(
                                     y,
                                     width,
                                     height: rendered_size,
-                                    font: current_font.clone(),
+                                    font: strip_subset_prefix(base_font).to_string(),
+                                    font_resource: current_font.clone(),
                                     font_size: rendered_size,
                                     page: page_num,
                                     is_bold: is_bold_font(base_font) || desc_bold,
@@ -617,6 +776,7 @@ fn extract_form_xobject_text_inner(
                                     is_strikeout: false,
                                     item_type: ItemType::Text,
                                     mcid: None,
+                                    color: fill_color,
                                 });
                             }
                         }

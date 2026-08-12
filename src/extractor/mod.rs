@@ -37,6 +37,7 @@ pub(crate) use layout::group_prefiltered_items_into_lines_with_thresholds_and_re
 pub(crate) use layout::is_newspaper_layout;
 pub(crate) use layout::ColumnRegion;
 pub use layout::{group_into_lines, group_into_lines_preserving_all_text};
+pub(crate) use xobjects::extract_page_images;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -160,7 +161,15 @@ pub(crate) fn extract_positioned_text_from_doc(
     font_cmaps: &FontCMaps,
     page_filter: Option<&HashSet<u32>>,
 ) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
-    extract_positioned_text_impl(doc, font_cmaps, page_filter, false, None)
+    extract_positioned_text_impl(doc, font_cmaps, page_filter, false, None, true)
+}
+
+pub(crate) fn extract_positioned_text_from_doc_raw(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    page_filter: Option<&HashSet<u32>>,
+) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
+    extract_positioned_text_impl(doc, font_cmaps, page_filter, false, None, false)
 }
 
 /// Extract selected pages and gather document-wide folio evidence only when a
@@ -190,7 +199,7 @@ fn extract_positioned_text_with_folio_context_impl(
     include_invisible: bool,
 ) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
     let Some(required_pages) = page_filter else {
-        return extract_positioned_text_impl(doc, font_cmaps, None, include_invisible, None);
+        return extract_positioned_text_impl(doc, font_cmaps, None, include_invisible, None, true);
     };
 
     let (
@@ -203,6 +212,7 @@ fn extract_positioned_text_with_folio_context_impl(
         Some(required_pages),
         include_invisible,
         None,
+        true,
     )?;
     if !layout::needs_document_page_number_context(&selected_items, doc.get_pages().len()) {
         return Ok((
@@ -225,6 +235,7 @@ fn extract_positioned_text_with_folio_context_impl(
             Some(&context_pages),
             include_invisible,
             Some(required_pages),
+            true,
         )?;
     selected_items.extend(context_items);
     selected_rects.extend(context_rects);
@@ -245,7 +256,30 @@ pub(crate) fn extract_positioned_text_for_document_analysis(
     font_cmaps: &FontCMaps,
     required_pages: &HashSet<u32>,
 ) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
-    extract_positioned_text_impl(doc, font_cmaps, None, false, Some(required_pages))
+    extract_positioned_text_impl(doc, font_cmaps, None, false, Some(required_pages), true)
+}
+
+/// Re-extract `pages` with invisible (Tr 3) text included.
+///
+/// A scan that carries its OCR result draws the page as a raster and puts the
+/// recognised words over it in text render mode 3. The visible pass drops that
+/// layer, so those pages come back holding nothing but an image placeholder.
+/// This is how the layer is read back. Errors on other pages cannot fail it.
+pub(crate) fn extract_positioned_text_include_invisible_for_pages(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    pages: &HashSet<u32>,
+) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
+    extract_positioned_text_impl(doc, font_cmaps, Some(pages), true, Some(pages), true)
+}
+
+/// Unmerged variant of [`extract_positioned_text_include_invisible_for_pages`].
+pub(crate) fn extract_positioned_text_include_invisible_for_pages_raw(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    pages: &HashSet<u32>,
+) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
+    extract_positioned_text_impl(doc, font_cmaps, Some(pages), true, Some(pages), false)
 }
 
 fn extract_positioned_text_impl(
@@ -254,6 +288,7 @@ fn extract_positioned_text_impl(
     page_filter: Option<&HashSet<u32>>,
     include_invisible: bool,
     required_pages: Option<&HashSet<u32>>,
+    merge_items: bool,
 ) -> Result<(PageExtraction, PageThresholds, HashSet<u32>), PdfError> {
     let pages = doc.get_pages();
     let mut all_items = Vec::new();
@@ -275,14 +310,25 @@ fn extract_positioned_text_impl(
                 continue;
             }
         }
-        let page_result = extract_page_text_items(
-            doc,
-            page_id,
-            *page_num,
-            font_cmaps,
-            include_invisible,
-            &mut style_cache,
-        );
+        let page_result = if merge_items {
+            extract_page_text_items(
+                doc,
+                page_id,
+                *page_num,
+                font_cmaps,
+                include_invisible,
+                &mut style_cache,
+            )
+        } else {
+            content_stream::extract_page_text_items_raw(
+                doc,
+                page_id,
+                *page_num,
+                font_cmaps,
+                include_invisible,
+                &mut style_cache,
+            )
+        };
         let ((mut items, mut rects, mut lines), has_gid_fonts, coords_rotated) = match page_result {
             Ok(extraction) => extraction,
             Err(error) if required_pages.is_some_and(|required| !required.contains(page_num)) => {
@@ -1017,6 +1063,7 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 width: end_x - first.x,
                 height: first.height,
                 font: first.font.clone(),
+                font_resource: first.font_resource.clone(),
                 font_size: first.font_size,
                 page: first.page,
                 is_bold: first.is_bold,
@@ -1025,6 +1072,7 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 is_strikeout: first.is_strikeout,
                 item_type: first.item_type.clone(),
                 mcid: first.mcid,
+                color: first.color,
             });
 
             i = j;
@@ -1051,11 +1099,19 @@ pub(crate) fn merge_subscript_items(items: Vec<TextItem>) -> Vec<TextItem> {
     let mut line_groups: Vec<(u32, f32, Vec<TextItem>)> = Vec::new();
 
     for item in items {
+        // A script baseline can fall within the tolerance of two tightly
+        // spaced table rows. Attach it to the closest row, not whichever row
+        // happened to be inserted first.
         let found = line_groups
-            .iter_mut()
-            .find(|(pg, y, _)| *pg == item.page && (item.y - *y).abs() < y_tolerance);
-        if let Some((_, _, group)) = found {
-            group.push(item);
+            .iter()
+            .enumerate()
+            .filter(|(_, (pg, y, _))| *pg == item.page && (item.y - *y).abs() < y_tolerance)
+            .min_by(|(_, (_, y_a, _)), (_, (_, y_b, _))| {
+                (item.y - *y_a).abs().total_cmp(&(item.y - *y_b).abs())
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = found {
+            line_groups[index].2.push(item);
         } else {
             let page = item.page;
             let y = item.y;
@@ -1320,6 +1376,7 @@ mod tests {
             width,
             height: 12.0,
             font: "F1".into(),
+            font_resource: "F1".into(),
             font_size: 12.0,
             page: 1,
             is_bold: false,
@@ -1328,6 +1385,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -1578,6 +1636,7 @@ mod tests {
                 width: 50.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -1586,6 +1645,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "World".into(),
@@ -1594,6 +1654,7 @@ mod tests {
                 width: 50.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -1602,6 +1663,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "Next line".into(),
@@ -1610,6 +1672,7 @@ mod tests {
                 width: 80.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -1618,6 +1681,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
 
@@ -2396,6 +2460,7 @@ mod tests {
                 width: 19.5,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2404,6 +2469,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "Prague".into(),
@@ -2412,6 +2478,7 @@ mod tests {
                 width: 42.0,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2420,6 +2487,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "Rules".into(),
@@ -2428,6 +2496,7 @@ mod tests {
                 width: 35.0,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2436,6 +2505,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
 
@@ -2455,6 +2525,7 @@ mod tests {
                 width: 8.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2463,6 +2534,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "A".into(),
@@ -2471,6 +2543,7 @@ mod tests {
                 width: 8.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2479,6 +2552,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "V".into(),
@@ -2487,6 +2561,7 @@ mod tests {
                 width: 8.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2495,6 +2570,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
 
@@ -2516,6 +2592,7 @@ mod tests {
                 width,
                 height: 13.3,
                 font: "F4".into(),
+                font_resource: "F4".into(),
                 font_size: 13.3,
                 page: 1,
                 is_bold: true,
@@ -2524,6 +2601,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }
         }
 
@@ -2552,6 +2630,7 @@ mod tests {
                 width,
                 height: 13.3,
                 font: "F5".into(),
+                font_resource: "F5".into(),
                 font_size: 13.3,
                 page: 1,
                 is_bold: false,
@@ -2560,6 +2639,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }
         }
 
@@ -2589,6 +2669,7 @@ mod tests {
                 width: 24.0,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2597,6 +2678,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "履行義務".into(),
@@ -2605,6 +2687,7 @@ mod tests {
                 width: 32.0,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2613,6 +2696,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "を識別す".into(),
@@ -2621,6 +2705,7 @@ mod tests {
                 width: 32.0,
                 height: 12.0,
                 font: "C2_0".into(),
+                font_resource: "C2_0".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2629,6 +2714,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
 
@@ -2645,6 +2731,7 @@ mod tests {
             width,
             height: 12.0,
             font: "F1".into(),
+            font_resource: "F1".into(),
             font_size: 12.0,
             page: 1,
             is_bold: false,
@@ -2653,6 +2740,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -2759,6 +2847,7 @@ mod tests {
                 width: 10.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2767,6 +2856,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "\u{05D1}".into(), // bet at x=200 (rightmost)
@@ -2775,6 +2865,7 @@ mod tests {
                 width: 10.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2783,6 +2874,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
         sort_line_items(&mut items);
@@ -2801,6 +2893,7 @@ mod tests {
                 width: 50.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2809,6 +2902,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
             TextItem {
                 text: "World".into(),
@@ -2817,6 +2911,7 @@ mod tests {
                 width: 50.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page: 1,
                 is_bold: false,
@@ -2825,6 +2920,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             },
         ];
         sort_line_items(&mut items);
@@ -2859,6 +2955,7 @@ mod tests {
                 width: 100.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page,
                 is_bold: false,
@@ -2867,6 +2964,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }],
         };
 
@@ -2905,6 +3003,7 @@ mod tests {
                 width: 100.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page,
                 is_bold: false,
@@ -2913,6 +3012,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }],
         };
 
@@ -2951,6 +3051,7 @@ mod tests {
                 width: 100.0,
                 height: 12.0,
                 font: "F1".into(),
+                font_resource: "F1".into(),
                 font_size: 12.0,
                 page,
                 is_bold: false,
@@ -2959,6 +3060,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }],
         };
 
@@ -2990,6 +3092,7 @@ mod tests {
             width,
             height: font_size,
             font: "F1".into(),
+            font_resource: "F1".into(),
             font_size,
             page: 1,
             is_bold: false,
@@ -2998,6 +3101,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -3039,6 +3143,20 @@ mod tests {
         let merged = merge_subscript_items(items);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "word²");
+    }
+
+    #[test]
+    fn test_merge_subscript_items_uses_closest_tight_table_row() {
+        let items = vec![
+            make_item_fs("CH", 494.9, 683.45, 20.0, 5.0),
+            make_item_fs("CH", 494.9, 674.31, 20.0, 5.0),
+            make_item_fs("4", 514.9, 681.8, 1.7, 2.9),
+            make_item_fs("4", 514.9, 672.6, 1.7, 2.9),
+        ];
+        let merged = merge_subscript_items(items);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "CH₄");
+        assert_eq!(merged[1].text, "CH₄");
     }
 
     #[test]

@@ -1543,6 +1543,7 @@ mod tests {
             width: 100.0,
             height: 12.0,
             font: "Helvetica".to_string(),
+            font_resource: "Helvetica".to_string(),
             font_size: 12.0,
             page,
             is_bold: false,
@@ -1551,6 +1552,7 @@ mod tests {
             is_strikeout: false,
             item_type: crate::types::ItemType::Text,
             mcid,
+            ..Default::default()
         }
     }
 

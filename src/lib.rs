@@ -58,8 +58,8 @@ pub use markdown::{
 };
 pub use process_mode::ProcessMode;
 pub use types::{
-    LayoutComplexity, PdfLine, PdfRect, StructuredPage, StructuredPagesResult, StructuredTable,
-    TextItem,
+    LayoutComplexity, PdfImage, PdfLine, PdfRect, Rgb, StructuredPage, StructuredPagesResult,
+    StructuredTable, TextItem,
 };
 
 use lopdf::Document;
@@ -439,6 +439,97 @@ pub struct PagesExtractionResult {
     pub is_complex: bool,
 }
 
+/// Pages that produced no visible text at all — nothing but image
+/// placeholders, or nothing.
+///
+/// Such a page is either a bare scan or a scan that already carries its OCR
+/// result as an invisible (Tr 3) text layer. Only a second extraction can
+/// tell the two apart, so this names the candidates for one.
+fn pages_without_visible_text(items: &[TextItem], page_count: u32) -> HashSet<u32> {
+    let with_text: HashSet<u32> = items
+        .iter()
+        .filter(|item| {
+            matches!(item.item_type, types::ItemType::Text) && !item.text.trim().is_empty()
+        })
+        .map(|item| item.page)
+        .collect();
+    (1..=page_count)
+        .filter(|page| !with_text.contains(page))
+        .collect()
+}
+
+/// Replace the items of pages that yielded no visible text with the result of
+/// an invisible-inclusive extraction, and report which pages that recovered
+/// text for.
+///
+/// The recovered layer is the file's own OCR output. It is real text drawn by
+/// the producer, not a guess, so it belongs in the extraction; a page it
+/// cannot recover keeps exactly the items it already had.
+fn recover_invisible_text_layer(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    page_count: u32,
+    items: &mut Vec<TextItem>,
+    page_thresholds: &mut HashMap<u32, f32>,
+    gid_pages: &mut HashSet<u32>,
+    raw: bool,
+) -> HashSet<u32> {
+    let candidates = pages_without_visible_text(items, page_count);
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+
+    let extraction = if raw {
+        extractor::extract_positioned_text_include_invisible_for_pages_raw(
+            doc,
+            font_cmaps,
+            &candidates,
+        )
+    } else {
+        extractor::extract_positioned_text_include_invisible_for_pages(doc, font_cmaps, &candidates)
+    };
+    let Ok(((invisible_items, _, _), invisible_thresholds, invisible_gid_pages)) = extraction
+    else {
+        return HashSet::new();
+    };
+
+    let recovered = candidates
+        .iter()
+        .copied()
+        .filter(|page| {
+            invisible_items.iter().any(|item| {
+                item.page == *page
+                    && matches!(item.item_type, types::ItemType::Text)
+                    && !item.text.trim().is_empty()
+            })
+        })
+        .collect::<HashSet<u32>>();
+    if recovered.is_empty() {
+        return recovered;
+    }
+
+    items.retain(|item| !recovered.contains(&item.page));
+    items.extend(
+        invisible_items
+            .into_iter()
+            .filter(|item| recovered.contains(&item.page)),
+    );
+    // Per-page order is preserved by a stable sort; document order is what the
+    // markdown and structured-page partitioners read next.
+    items.sort_by_key(|item| item.page);
+    for (page, threshold) in invisible_thresholds {
+        if recovered.contains(&page) {
+            page_thresholds.insert(page, threshold);
+        }
+    }
+    gid_pages.extend(
+        invisible_gid_pages
+            .into_iter()
+            .filter(|page| recovered.contains(page)),
+    );
+    recovered
+}
+
 /// Extract formatted markdown for pages of a PDF, with layout
 /// classification metadata.
 ///
@@ -474,7 +565,7 @@ pub fn extract_pages_markdown_mem(
             .filter_map(|page| page.checked_add(1))
             .collect()
     });
-    let ((all_items, all_rects, all_lines), page_thresholds, gid_pages) =
+    let ((mut all_items, all_rects, all_lines), mut page_thresholds, mut gid_pages) =
         if let Some(required_pages) = required_pages.as_ref() {
             extractor::extract_positioned_text_for_document_analysis(
                 &doc,
@@ -484,6 +575,15 @@ pub fn extract_pages_markdown_mem(
         } else {
             extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?
         };
+    let recovered_invisible_pages = recover_invisible_text_layer(
+        &doc,
+        &font_cmaps,
+        page_count,
+        &mut all_items,
+        &mut page_thresholds,
+        &mut gid_pages,
+        false,
+    );
     let text_quality = analyze_text_quality(&all_items);
 
     // Resolve page numbers with full-document context before partitioning.
@@ -609,10 +709,19 @@ pub fn extract_pages_markdown_mem(
                 OCR_REASON_SUSPECTED_GARBLED_TEXT,
             );
         }
-        if has_template_image {
+        // A raster page whose text came back only from its invisible layer is
+        // a scan that already carries its OCR result. Routing it to OCR would
+        // redo work the file has already done, and blanking its markdown would
+        // throw away the words the producer wrote. Pages with visible text over
+        // a scan are untouched by this: they are still routed to OCR.
+        let has_recovered_text_layer = recovered_invisible_pages.contains(&page_1idx)
+            && !md.trim().is_empty()
+            && !is_garbage_text(&md);
+
+        if has_template_image && !has_recovered_text_layer {
             add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_SCANNED);
         }
-        if has_vector_text {
+        if has_vector_text && !has_recovered_text_layer {
             add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_VECTOR_TEXT);
         }
         let ocr_reason = page_ocr_reason(&ocr_reasons_by_page, page_1idx);
@@ -621,8 +730,8 @@ pub fn extract_pages_markdown_mem(
             || md.trim().is_empty()
             || has_gid
             || is_garbage_text(&md)
-            || has_template_image
-            || has_vector_text;
+            || (has_template_image && !has_recovered_text_layer)
+            || (has_vector_text && !has_recovered_text_layer);
 
         if needs_ocr {
             pages_needing_ocr.push(page_1idx);
@@ -658,8 +767,17 @@ pub fn extract_structured_pages_mem(
     validate_pdf_bytes(buffer)?;
     let (doc, page_count) = load_document_from_mem(buffer)?;
     let font_cmaps = FontCMaps::from_doc(&doc);
-    let ((all_items, all_rects, all_lines), _, _) =
-        extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
+    let ((mut all_items, all_rects, all_lines), mut raw_thresholds, mut raw_gid_pages) =
+        extractor::extract_positioned_text_from_doc_raw(&doc, &font_cmaps, None)?;
+    recover_invisible_text_layer(
+        &doc,
+        &font_cmaps,
+        page_count,
+        &mut all_items,
+        &mut raw_thresholds,
+        &mut raw_gid_pages,
+        true,
+    );
     let markdown_result = extract_pages_markdown_mem(buffer, pages)?;
     let page_ids = doc.get_pages();
     let struct_tree = structure_tree::StructTree::from_doc(&doc);
@@ -685,6 +803,7 @@ pub fn extract_structured_pages_mem(
                 items: Vec::new(),
                 rects: Vec::new(),
                 lines: Vec::new(),
+                images: Vec::new(),
                 tagged_roles: Vec::new(),
                 tables: Vec::new(),
             });
@@ -746,6 +865,11 @@ pub fn extract_structured_pages_mem(
             })
             .collect();
 
+        let images = page_ids
+            .get(&page_1idx)
+            .map(|&id| extractor::extract_page_images(&doc, id, page_1idx))
+            .unwrap_or_default();
+
         let page_box = page_ids
             .get(&page_1idx)
             .and_then(|&id| extractor::get_page_box(&doc, id))
@@ -773,6 +897,7 @@ pub fn extract_structured_pages_mem(
             items,
             rects,
             lines,
+            images,
             tagged_roles,
             tables,
         });
@@ -5135,6 +5260,7 @@ mod text_cluster_column_undercount_tests {
             width: text.len() as f32 * 5.0,
             height: 10.0,
             font: "F".into(),
+            font_resource: "F".into(),
             font_size: 10.0,
             page: 1,
             is_bold: false,
@@ -5143,6 +5269,7 @@ mod text_cluster_column_undercount_tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -5411,6 +5538,7 @@ mod table_candidate_selection_tests {
             width: 50.0,
             height: 10.0,
             font: "F1".to_string(),
+            font_resource: "F1".to_string(),
             font_size: 10.0,
             page: 1,
             is_bold: false,
@@ -5419,6 +5547,7 @@ mod table_candidate_selection_tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -6241,6 +6370,7 @@ mod tests {
             width,
             height,
             font: "Helvetica".to_string(),
+            font_resource: "Helvetica".to_string(),
             font_size: height,
             page: 1,
             is_bold: false,
@@ -6249,6 +6379,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -6329,6 +6460,7 @@ mod tests {
             width: 280.0,
             height: 240.0,
             page: 1,
+            ..Default::default()
         }];
 
         let complexity = compute_layout_complexity(&items, &items, &rects, &lines);

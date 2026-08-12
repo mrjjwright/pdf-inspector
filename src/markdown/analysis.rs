@@ -697,6 +697,7 @@ mod tests {
             width: text.len() as f32 * font_size * 0.5,
             height: font_size,
             font: "Test".into(),
+            font_resource: "Test".into(),
             font_size,
             page: 1,
             is_bold: bold,
@@ -705,6 +706,7 @@ mod tests {
             is_strikeout: false,
             item_type: crate::types::ItemType::Text,
             mcid: None,
+            ..Default::default()
         };
         crate::types::TextLine {
             items: vec![item],

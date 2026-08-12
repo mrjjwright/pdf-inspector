@@ -2066,6 +2066,7 @@ mod tests {
             width: 5.0,
             height: 10.0,
             font: String::new(),
+            font_resource: String::new(),
             font_size: 10.0,
             page,
             is_bold: false,
@@ -2074,6 +2075,7 @@ mod tests {
             is_strikeout: false,
             item_type: crate::types::ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -2103,6 +2105,7 @@ mod tests {
                     width: 100.0,
                     height: 20.0,
                     page: 1,
+                    ..Default::default()
                 });
             }
         }
@@ -2261,6 +2264,7 @@ mod tests {
             width: 440.0,
             height: 150.0,
             page: 1,
+            ..Default::default()
         }];
         for (x, height) in [(120.0, 55.0), (210.0, 90.0), (300.0, 70.0), (390.0, 115.0)] {
             rects.push(PdfRect {
@@ -2269,6 +2273,7 @@ mod tests {
                 width: 45.0,
                 height,
                 page: 1,
+                ..Default::default()
             });
         }
         // A second connected family keeps the bar cluster above the detector's
@@ -2285,6 +2290,7 @@ mod tests {
                 width: 45.0,
                 height,
                 page: 1,
+                ..Default::default()
             });
         }
 
@@ -2477,6 +2483,7 @@ mod tests {
                     width: 100.0,
                     height: 20.0,
                     page: 1,
+                    ..Default::default()
                 });
             }
         }
@@ -2586,6 +2593,7 @@ mod tests {
                 width: 10.0,
                 height: 10.0,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         assert!(split_from_hint_regions(&items, &rects, 1).is_empty());
@@ -2603,6 +2611,7 @@ mod tests {
                 width: 10.0,
                 height: 10.0,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         assert!(split_from_hint_regions(&items, &rects, 1).is_empty());

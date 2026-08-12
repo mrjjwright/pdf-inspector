@@ -67,6 +67,14 @@ pub struct PdfClassification {
     pub confidence: f64,
 }
 
+/// A device RGB colour, components in `0.0`-`1.0`.
+#[napi(object)]
+pub struct ColorJs {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
 /// A positioned text item extracted from a PDF.
 #[napi(object)]
 pub struct TextItem {
@@ -91,6 +99,8 @@ pub struct TextItem {
     pub link_url: Option<String>,
     /// Marked Content ID linking this item to tagged-PDF structure.
     pub mcid: Option<i64>,
+    /// Colour the glyphs paint with, `None` when it could not be resolved.
+    pub color: Option<ColorJs>,
 }
 
 #[napi(object)]
@@ -99,6 +109,10 @@ pub struct PdfRectJs {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Fill colour, `None` when the rect was never filled.
+    pub fill_color: Option<ColorJs>,
+    /// Stroke colour, `None` when the rect was never stroked.
+    pub stroke_color: Option<ColorJs>,
 }
 
 #[napi(object)]
@@ -107,6 +121,27 @@ pub struct PdfLineJs {
     pub y1: f64,
     pub x2: f64,
     pub y2: f64,
+}
+
+/// One painted placement of an image XObject.
+///
+/// `x`/`y` are the placement's left and bottom edges in PDF points with the
+/// origin at the page bottom-left, matching `TextItem` coordinates. An image
+/// painted twice appears twice, sharing an `xref`.
+#[napi(object)]
+pub struct PdfImageJs {
+    /// Object number of the image XObject stream.
+    pub xref: u32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Source raster width in pixels (`/Width`).
+    pub pixel_width: u32,
+    /// Source raster height in pixels (`/Height`).
+    pub pixel_height: u32,
+    /// Stream length in bytes, still in its `/Filter` encoding.
+    pub byte_length: f64,
 }
 
 #[napi(object)]
@@ -134,6 +169,8 @@ pub struct StructuredPageJs {
     pub items: Vec<TextItem>,
     pub rects: Vec<PdfRectJs>,
     pub lines: Vec<PdfLineJs>,
+    /// Image XObject placements on this page, in paint order.
+    pub images: Vec<PdfImageJs>,
     pub tagged_roles: Vec<TaggedRoleJs>,
     pub tables: Vec<StructuredTableJs>,
 }
@@ -224,6 +261,14 @@ fn convert_item_type(t: &pdf_inspector::types::ItemType) -> (ItemType, Option<St
     }
 }
 
+fn to_napi_color(color: Option<pdf_inspector::Rgb>) -> Option<ColorJs> {
+    color.map(|c| ColorJs {
+        r: c.r as f64,
+        g: c.g as f64,
+        b: c.b as f64,
+    })
+}
+
 fn to_napi_text_item(item: pdf_inspector::TextItem) -> TextItem {
     let (item_type, link_url) = convert_item_type(&item.item_type);
     TextItem {
@@ -242,6 +287,7 @@ fn to_napi_text_item(item: pdf_inspector::TextItem) -> TextItem {
         item_type,
         link_url,
         mcid: item.mcid,
+        color: to_napi_color(item.color),
     }
 }
 
@@ -387,6 +433,8 @@ pub fn extract_structured_pages(
                             y: r.y as f64,
                             width: r.width as f64,
                             height: r.height as f64,
+                            fill_color: to_napi_color(r.fill_color),
+                            stroke_color: to_napi_color(r.stroke_color),
                         })
                         .collect(),
                     lines: page
@@ -397,6 +445,20 @@ pub fn extract_structured_pages(
                             y1: l.y1 as f64,
                             x2: l.x2 as f64,
                             y2: l.y2 as f64,
+                        })
+                        .collect(),
+                    images: page
+                        .images
+                        .into_iter()
+                        .map(|i| PdfImageJs {
+                            xref: i.xref,
+                            x: i.x as f64,
+                            y: i.y as f64,
+                            width: i.width as f64,
+                            height: i.height as f64,
+                            pixel_width: i.pixel_width,
+                            pixel_height: i.pixel_height,
+                            byte_length: i.byte_length as f64,
                         })
                         .collect(),
                     tagged_roles: page

@@ -74,6 +74,7 @@ pub fn extract_page_links(doc: &Document, page_id: ObjectId, page_num: u32) -> V
                             width,
                             height,
                             font: String::new(),
+                            font_resource: String::new(),
                             font_size: 0.0,
                             page: page_num,
                             is_bold: false,
@@ -82,6 +83,8 @@ pub fn extract_page_links(doc: &Document, page_id: ObjectId, page_num: u32) -> V
                             is_strikeout: false,
                             item_type: ItemType::Link(url),
                             mcid: None,
+                            // Annotation links carry no content-stream colour.
+                            color: None,
                         });
                     }
                 }
@@ -362,6 +365,7 @@ pub(crate) fn walk_form_fields(
         width,
         height,
         font: String::new(),
+        font_resource: String::new(),
         font_size: 0.0,
         page: page_num,
         is_bold: false,
@@ -370,6 +374,7 @@ pub(crate) fn walk_form_fields(
         is_strikeout: false,
         item_type: ItemType::FormField,
         mcid: None,
+        color: None,
     });
 }
 

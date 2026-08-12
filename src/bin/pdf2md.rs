@@ -127,6 +127,7 @@ mod tests {
             width: 23.456,
             height: 9.876,
             font: "F1".to_string(),
+            font_resource: "F1".to_string(),
             font_size: 10.0,
             page: 2,
             is_bold: false,
@@ -135,6 +136,7 @@ mod tests {
             is_strikeout: true,
             item_type: ItemType::Text,
             mcid: Some(7),
+            ..Default::default()
         }];
 
         let json = format_items_json(&items);

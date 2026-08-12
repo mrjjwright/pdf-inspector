@@ -517,6 +517,7 @@ mod tests {
                 width: text.len() as f32 * size * 0.45,
                 height: size,
                 font: font.into(),
+                font_resource: font.into(),
                 font_size: size,
                 page: 1,
                 is_bold: bold,
@@ -525,6 +526,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: ItemType::Text,
                 mcid: None,
+                ..Default::default()
             }],
             y,
             page: 1,
@@ -675,6 +677,7 @@ mod tests {
             width: 38.0,
             height: 12.0,
             font: "Section".into(),
+            font_resource: "Section".into(),
             font_size: 12.0,
             page: 1,
             is_bold: true,
@@ -683,6 +686,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         });
         let lines = vec![
             parent,

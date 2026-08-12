@@ -440,6 +440,7 @@ mod tests {
             width,
             height: 11.0,
             font: "F1".into(),
+            font_resource: "F1".into(),
             font_size: 11.0,
             page: 1,
             is_bold: false,
@@ -448,6 +449,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 

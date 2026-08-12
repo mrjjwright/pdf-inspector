@@ -104,6 +104,51 @@ fn test_structured_pages_exposes_native_table_evidence() {
 }
 
 #[test]
+fn test_structured_items_report_resolved_font_name_not_resource_id() {
+    let buf = make_text_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET", "0 0 612 792");
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let item = &result.pages[0].items[0];
+    assert_eq!(
+        item.font, "Helvetica",
+        "font must carry the BaseFont name, not the page resource id"
+    );
+    assert_eq!(
+        item.font_resource, "F1",
+        "the resource id stays available for producer heuristics"
+    );
+}
+
+#[test]
+fn test_structured_pages_list_image_placements() {
+    let buf = std::fs::read("tests/fixtures/text_page_with_watermark_image.pdf").unwrap();
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let images: Vec<_> = result.pages.iter().flat_map(|p| p.images.iter()).collect();
+    assert!(
+        !images.is_empty(),
+        "a page painting an image XObject must list it"
+    );
+    for image in &images {
+        assert!(image.xref > 0, "every placement names its XObject");
+        assert!(
+            image.width > 0.0 && image.height > 0.0,
+            "placement rect must have extent: {image:?}"
+        );
+        assert!(
+            image.pixel_width > 0 && image.pixel_height > 0,
+            "pixel size comes from the image dictionary: {image:?}"
+        );
+        assert!(image.byte_length > 0, "stream must have bytes: {image:?}");
+    }
+}
+
+#[test]
+fn test_pages_without_images_list_none() {
+    let buf = make_text_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET", "0 0 612 792");
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    assert!(result.pages[0].images.is_empty());
+}
+
+#[test]
 fn test_structured_pages_exposes_mcid_and_tag_role() {
     let buf = std::fs::read("tests/fixtures/firecrawl_docs_tagged.pdf").unwrap();
     let result = extract_structured_pages_mem(&buf, Some(&[0])).expect("structured extraction");
@@ -332,6 +377,7 @@ fn make_text_item(text: &str, x: f32, y: f32, font_size: f32, page: u32) -> Text
         width: text.len() as f32 * font_size * 0.5,
         height: font_size,
         font: "Helvetica".to_string(),
+        font_resource: "Helvetica".to_string(),
         font_size,
         page,
         is_bold: false,
@@ -340,6 +386,7 @@ fn make_text_item(text: &str, x: f32, y: f32, font_size: f32, page: u32) -> Text
         is_strikeout: false,
         item_type: ItemType::Text,
         mcid: None,
+        ..Default::default()
     }
 }
 
@@ -359,6 +406,7 @@ fn make_text_item_with_font(
         width: text.len() as f32 * font_size * 0.5,
         height: font_size,
         font: font.to_string(),
+        font_resource: font.to_string(),
         font_size,
         page,
         is_bold: is_bold_font(font),
@@ -367,6 +415,7 @@ fn make_text_item_with_font(
         is_strikeout: false,
         item_type: ItemType::Text,
         mcid: None,
+        ..Default::default()
     }
 }
 
@@ -4066,6 +4115,44 @@ fn test_process_pdf_recovers_corrupted_startxref_pointer() {
     assert!(
         md.contains("Order Detail Report by Account") && md.contains("WIDGET ASSEMBLY"),
         "recovered document should extract its real text, got: {md:?}"
+    );
+}
+
+/// A scan that already carries its OCR result draws the page as a raster and
+/// puts the recognised words over it in text render mode 3. The visible pass
+/// drops that layer, so the page used to come back with empty Markdown, no
+/// items but an image placeholder, and `needs_ocr` — while `pdftotext` read
+/// the words fine. The layer is real text the producer wrote, so
+/// `extract_pages_markdown` must return it, `extract_structured_pages` must
+/// carry it as items, and the page must not be routed to OCR a second time.
+#[test]
+fn test_extract_pages_markdown_recovers_invisible_text_layer_over_a_scan() {
+    let buf = std::fs::read("tests/fixtures/scan_with_invisible_text_layer.pdf").unwrap();
+
+    let ext = extract_pages_markdown_mem(&buf, None).expect("fixture should extract");
+    let page = &ext.pages[0];
+    assert!(
+        page.markdown.contains("Recognised heading from the scan")
+            && page.markdown.contains("only as an invisible text layer"),
+        "the invisible text layer is the page's real text and must be returned, got: {:?}",
+        page.markdown
+    );
+    assert!(
+        !page.needs_ocr,
+        "a scan whose OCR result is already embedded must not be routed to OCR again"
+    );
+
+    let structured =
+        pdf_inspector::extract_structured_pages_mem(&buf, None).expect("fixture should extract");
+    let items_text: String = structured.pages[0]
+        .items
+        .iter()
+        .map(|item| item.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        items_text.contains("Recognised heading from the scan"),
+        "structured items must carry the recovered layer too, got: {items_text:?}"
     );
 }
 

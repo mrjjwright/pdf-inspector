@@ -2455,6 +2455,7 @@ mod tests {
             height: 12.0,
             font_size: 12.0,
             font: String::new(),
+            font_resource: String::new(),
             page,
             is_bold: false,
             is_italic: false,
@@ -2462,6 +2463,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -2609,6 +2611,7 @@ mod tests {
                     height: 12.0,
                     font_size: 12.0,
                     font: String::new(),
+                    font_resource: String::new(),
                     page,
                     is_bold: false,
                     is_italic: false,
@@ -2616,6 +2619,7 @@ mod tests {
                     is_strikeout: false,
                     item_type: ItemType::Text,
                     mcid: None,
+                    ..Default::default()
                 });
             }
             y -= 14.0;

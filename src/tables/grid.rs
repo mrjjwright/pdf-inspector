@@ -380,14 +380,39 @@ pub(crate) fn join_cell_items(items: &[&TextItem]) -> String {
             let y_diff = (item.y - prev_item.y).abs();
 
             // Current item is subscript/superscript (smaller than previous)
-            let is_sub_super = font_ratio < 0.85 && y_diff > 1.0;
+            let is_sub_super = font_ratio < 0.85 && y_diff > 0.2;
             // Previous item was subscript/superscript (returning to normal size)
             let was_sub_super = reverse_font_ratio < 0.85 && y_diff > 1.0;
 
-            if prev_ends_with_hyphen
+            if is_sub_super && text.chars().all(|ch| ch.is_ascii_digit()) {
+                let script = text
+                    .chars()
+                    .map(|ch| match ch {
+                        '0' => '₀',
+                        '1' => '₁',
+                        '2' => '₂',
+                        '3' => '₃',
+                        '4' => '₄',
+                        '5' => '₅',
+                        '6' => '₆',
+                        '7' => '₇',
+                        '8' => '₈',
+                        '9' => '₉',
+                        other => other,
+                    })
+                    .collect::<String>();
+                // Some tagged PDFs emit the closing delimiter in the parent
+                // run even though the script is drawn immediately before it.
+                if let Some(close_at) = result.trim_end().rfind([')', ']', '}']) {
+                    let before_close = result[..close_at].trim_end();
+                    let close_and_after = &result[close_at..];
+                    result = format!("{before_close}{script}{close_and_after}");
+                } else {
+                    result.push_str(&script);
+                }
+            } else if prev_ends_with_hyphen
                 || curr_is_hyphen
                 || curr_starts_with_hyphen
-                || is_sub_super
                 || was_sub_super
                 || prev_ends_with_open_delimiter
                 || curr_starts_with_close_delimiter
@@ -517,6 +542,7 @@ mod tests {
             width: text.len() as f32 * font_size * 0.5,
             height: font_size,
             font: "TestFont".to_string(),
+            font_resource: "TestFont".to_string(),
             font_size,
             page: 1,
             is_bold: false,
@@ -525,6 +551,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -729,6 +756,30 @@ mod tests {
     }
 
     #[test]
+    fn test_join_cell_items_subscript_before_parent_close() {
+        let parent = make_item("6/15 (CH )", 494.39, 639.436, 6.0);
+        let mut digit = make_item("4", 518.426, 637.438, 3.498);
+        digit.width = 2.0;
+        assert_eq!(join_cell_items(&[&parent, &digit]), "6/15 (CH₄)");
+    }
+
+    #[test]
+    fn test_join_cell_items_shallow_subscript_before_parent_close() {
+        let parent = make_item("(CH", 224.4, 656.4, 12.0);
+        let close = make_item(")", 248.88, 656.4, 12.0);
+        let digit = make_item("4", 244.68, 655.44, 6.96);
+        assert_eq!(join_cell_items(&[&parent, &close, &digit]), "(CH₄)");
+    }
+
+    #[test]
+    fn test_join_cell_items_very_shallow_subscript_before_parent_close() {
+        let parent = make_item("(CH", 247.8, 656.4, 12.0);
+        let close = make_item(")", 272.64, 656.4, 12.0);
+        let digit = make_item("4", 268.08, 655.92, 8.04);
+        assert_eq!(join_cell_items(&[&parent, &close, &digit]), "(CH₄)");
+    }
+
+    #[test]
     fn test_join_cell_items_hyphen_no_space() {
         let a = make_item("pre", 100.0, 500.0, 10.0);
         let b = make_item("-", 120.0, 500.0, 10.0);
@@ -752,7 +803,7 @@ mod tests {
     fn test_join_cell_items_subscript_no_space() {
         let a = make_item("H", 100.0, 500.0, 12.0);
         let b = make_item("2", 110.0, 497.0, 8.0); // smaller font, Y offset
-        assert_eq!(join_cell_items(&[&a, &b]), "H2");
+        assert_eq!(join_cell_items(&[&a, &b]), "H₂");
     }
 
     #[test]
@@ -910,6 +961,7 @@ mod tests {
                         font_size: 7.0,
                         height: 7.0,
                         font: String::new(),
+                        font_resource: String::new(),
                         is_bold: false,
                         is_italic: false,
                         is_underline: false,
@@ -917,6 +969,7 @@ mod tests {
                         item_type: ItemType::Text,
                         mcid: None,
                         page: 1,
+                        ..Default::default()
                     },
                 ));
             }
@@ -948,6 +1001,7 @@ mod tests {
                         font_size: 10.0,
                         height: 7.0,
                         font: String::new(),
+                        font_resource: String::new(),
                         is_bold: false,
                         is_italic: false,
                         is_underline: false,
@@ -955,6 +1009,7 @@ mod tests {
                         item_type: ItemType::Text,
                         mcid: None,
                         page: 1,
+                        ..Default::default()
                     },
                 ));
             }

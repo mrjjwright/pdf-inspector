@@ -3233,6 +3233,7 @@ mod tests {
             width: text.len() as f32 * font_size * 0.5,
             height: font_size,
             font: "TestFont".to_string(),
+            font_resource: "TestFont".to_string(),
             font_size,
             page: 1,
             is_bold: false,
@@ -3241,6 +3242,7 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
+            ..Default::default()
         }
     }
 
@@ -3255,6 +3257,7 @@ mod tests {
             width: 396.0,
             height: 216.0,
             page: 1,
+            ..Default::default()
         }];
         let bars = [
             (208.0, 618.0, 59.0),
@@ -3274,6 +3277,7 @@ mod tests {
                 width: 46.0,
                 height: h,
                 page: 1,
+                ..Default::default()
             });
         }
         rects
@@ -3327,6 +3331,7 @@ mod tests {
                     width: 80.0,
                     height: 20.0,
                     page: 1,
+                    ..Default::default()
                 });
             }
         }
@@ -3434,6 +3439,7 @@ mod tests {
                 width,
                 height,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         assert_eq!(detect_chart_regions(&items, &rects, 1).len(), 1);
@@ -3484,6 +3490,7 @@ mod tests {
                 width,
                 height,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         assert!(detect_chart_regions(&items, &rects, 1).is_empty());
@@ -3522,6 +3529,7 @@ mod tests {
                 width,
                 height,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         assert_eq!(detect_chart_regions(&items, &rects, 1).len(), 1);
@@ -4451,6 +4459,7 @@ mod tests {
                 width: w,
                 height: h,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&items, &rects, 1);
@@ -4489,6 +4498,7 @@ mod tests {
                 width: w,
                 height: h,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&items, &rects, 1);
@@ -4506,6 +4516,7 @@ mod tests {
                 width: 20.0,
                 height: 20.0,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&[], &rects, 1);
@@ -4526,6 +4537,7 @@ mod tests {
                 width: 38.0,
                 height: 10.0,
                 page: 1,
+                ..Default::default()
             });
         }
         let (tables, hints) = detect_tables_from_rects(&[], &page_rects, 1);
@@ -4652,6 +4664,7 @@ mod tests {
                 width: 300.0,
                 height: 22.0,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         // Unrelated scattered rects push the page past the 6-rect page gate
@@ -4664,6 +4677,7 @@ mod tests {
                 width: 40.0,
                 height: 15.0,
                 page: 1,
+                ..Default::default()
             });
         }
         let items: Vec<TextItem> = ["Step One: Plan", "Step Two: Build", "Step Three: Ship"]
@@ -4703,6 +4717,7 @@ mod tests {
                     width: 50.0,
                     height: 10.0,
                     font: String::new(),
+                    font_resource: String::new(),
                     font_size: 10.0,
                     page: 1,
                     is_bold: false,
@@ -4711,6 +4726,7 @@ mod tests {
                     is_strikeout: false,
                     item_type: crate::types::ItemType::Text,
                     mcid: None,
+                    ..Default::default()
                 });
             }
         }
@@ -4722,6 +4738,7 @@ mod tests {
                 width: w,
                 height: h,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&items, &rects, 1);
@@ -4745,6 +4762,7 @@ mod tests {
                 width: 180.0,
                 height: 18.0,
                 page,
+                ..Default::default()
             });
         }
 
@@ -4982,6 +5000,7 @@ mod tests {
                 width: w,
                 height: h,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&[], &rects, 1);
@@ -5014,6 +5033,7 @@ mod tests {
                 width: 40.0,
                 height: 10.0,
                 font: String::new(),
+                font_resource: String::new(),
                 font_size: 10.0,
                 page: 1,
                 is_bold: false,
@@ -5022,6 +5042,7 @@ mod tests {
                 is_strikeout: false,
                 item_type: crate::types::ItemType::Text,
                 mcid: None,
+                ..Default::default()
             });
         }
         let rects: Vec<crate::types::PdfRect> = page_rects
@@ -5032,6 +5053,7 @@ mod tests {
                 width: w,
                 height: h,
                 page: 1,
+                ..Default::default()
             })
             .collect();
         let (tables, hints) = detect_tables_from_rects(&items, &rects, 1);
@@ -5062,6 +5084,7 @@ mod tests {
                 width: 505.0,
                 height: 15.5,
                 page,
+                ..Default::default()
             });
         }
 
@@ -5074,6 +5097,7 @@ mod tests {
                 width: 505.0,
                 height: 15.5,
                 page,
+                ..Default::default()
             });
         }
 
@@ -5085,6 +5109,7 @@ mod tests {
                 width: 594.0,
                 height: 774.0,
                 page,
+                ..Default::default()
             });
         }
 
