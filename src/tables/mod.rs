@@ -300,6 +300,7 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             item_type: item.item_type.clone(),
             mcid: item.mcid,
             color: item.color,
+            source_locators: item.source_locators.clone(),
         });
     }
 
@@ -324,6 +325,7 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             item_type: item.item_type.clone(),
             mcid: item.mcid,
             color: item.color,
+            source_locators: item.source_locators.clone(),
         });
     }
 

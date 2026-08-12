@@ -135,6 +135,10 @@ fn merge_adjacent_items_preserving(
                 item_type: first_item.item_type.clone(),
                 mcid: first_item.mcid,
                 color: first_item.color,
+                source_locators: indices
+                    .iter()
+                    .flat_map(|&index| items[index].source_locators.iter().cloned())
+                    .collect(),
             });
             index_map.push(indices);
 

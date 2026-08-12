@@ -21,6 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use content_stream::extract_page_text_items;
+pub(crate) use links::extract_form_fields_with_evidence;
+pub(crate) use links::extract_page_annotations;
 use links::{extract_form_fields, extract_page_links};
 
 // Re-export public types so existing `crate::extractor::X` paths keep working.
@@ -1056,6 +1058,10 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 j += 1;
             }
 
+            let source_locators = group[i..j]
+                .iter()
+                .flat_map(|item| item.source_locators.iter().cloned())
+                .collect();
             merged.push(TextItem {
                 text,
                 x: first.x,
@@ -1073,6 +1079,7 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 item_type: first.item_type.clone(),
                 mcid: first.mcid,
                 color: first.color,
+                source_locators,
             });
 
             i = j;
@@ -1183,6 +1190,7 @@ pub(crate) fn merge_subscript_items(items: Vec<TextItem>) -> Vec<TextItem> {
                             let raised = item.y > parent.y + parent.font_size * 0.1;
                             parent.text.push_str(&map_script_digits(&item.text, raised));
                             parent.width = (item.x + item.width) - parent.x;
+                            parent.source_locators.extend(item.source_locators);
                             continue;
                         }
                     }
@@ -1223,7 +1231,11 @@ pub(crate) fn get_number(obj: &Object) -> Option<f32> {
 /// Visible page box: CropBox if present, else MediaBox, walking page-tree
 /// inheritance (both attributes are inheritable). Returns normalized
 /// (x0, y0, x1, y1) in PDF space.
-pub(crate) fn get_page_box(doc: &Document, page_id: ObjectId) -> Option<(f32, f32, f32, f32)> {
+pub(crate) fn get_page_box_named(
+    doc: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<(f32, f32, f32, f32)> {
     fn find_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<Vec<f32>> {
         let mut id = page_id;
         for _ in 0..32 {
@@ -1251,13 +1263,35 @@ pub(crate) fn get_page_box(doc: &Document, page_id: ObjectId) -> Option<(f32, f3
         }
         None
     }
-    let v = find_box(doc, page_id, b"CropBox").or_else(|| find_box(doc, page_id, b"MediaBox"))?;
+    let v = find_box(doc, page_id, key)?;
     Some((
         v[0].min(v[2]),
         v[1].min(v[3]),
         v[0].max(v[2]),
         v[1].max(v[3]),
     ))
+}
+
+pub(crate) fn get_page_box(doc: &Document, page_id: ObjectId) -> Option<(f32, f32, f32, f32)> {
+    get_page_box_named(doc, page_id, b"CropBox")
+        .or_else(|| get_page_box_named(doc, page_id, b"MediaBox"))
+}
+
+pub(crate) fn get_page_rotation(doc: &Document, page_id: ObjectId) -> i32 {
+    let mut id = page_id;
+    for _ in 0..32 {
+        let Ok(dict) = doc.get_dictionary(id) else {
+            return 0;
+        };
+        if let Ok(value) = dict.get(b"Rotate") {
+            return value.as_i64().unwrap_or(0) as i32;
+        }
+        match dict.get(b"Parent") {
+            Ok(Object::Reference(parent)) => id = *parent,
+            _ => return 0,
+        }
+    }
+    0
 }
 
 #[cfg(test)]

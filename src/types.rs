@@ -84,6 +84,48 @@ pub struct Rgb {
     pub b: f32,
 }
 
+/// One indirect object in the native PDF object graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PdfObjectRef {
+    pub object: u32,
+    pub generation: u16,
+}
+
+impl From<lopdf::ObjectId> for PdfObjectRef {
+    fn from(id: lopdf::ObjectId) -> Self {
+        Self {
+            object: id.0,
+            generation: id.1,
+        }
+    }
+}
+
+/// Native source of one extracted text fragment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PdfSourceLocator {
+    pub page_object: PdfObjectRef,
+    /// Page object followed by nested Form XObjects, in paint order.
+    pub container_path: Vec<PdfObjectRef>,
+    pub content_stream: Option<PdfObjectRef>,
+    pub operation_index: u32,
+    /// Text-bearing element within a `TJ` array.
+    pub operand_index: Option<u32>,
+    /// Original string operand bytes before decoding and normalization.
+    pub raw_bytes: Vec<u8>,
+    /// Unicode text decoded from this one native operand before item merging.
+    pub decoded_text: String,
+    pub text_matrix: Option<[f32; 6]>,
+    pub ctm: Option<[f32; 6]>,
+    pub font_resource: String,
+    pub font_size: f32,
+    pub text_render_mode: i32,
+    pub char_spacing: f32,
+    pub word_spacing: f32,
+    pub text_rise: f32,
+    pub fill_color: Option<Rgb>,
+    pub stroke_color: Option<Rgb>,
+}
+
 /// A line segment from PDF path operators (`m`/`l`/`S`).
 #[derive(Debug, Clone)]
 pub struct PdfLine {
@@ -121,6 +163,11 @@ pub struct PdfRect {
 pub struct PdfImage {
     /// Object number of the Image XObject stream (the PDF cross-reference id).
     pub xref: u32,
+    pub xref_generation: u16,
+    /// Resource names followed through page and nested Form dictionaries.
+    pub resource_path: Vec<String>,
+    pub paint_source: PdfSourceLocator,
+    pub is_inline: bool,
     /// Left edge of the placement in PDF points, origin at the page bottom-left.
     pub x: f32,
     /// Bottom edge of the placement in PDF points, origin at the page bottom-left.
@@ -140,6 +187,72 @@ pub struct PdfImage {
     pub page: u32,
 }
 
+/// Native page annotation evidence.
+#[derive(Debug, Clone, Default)]
+pub struct PdfAnnotation {
+    pub object: Option<PdfObjectRef>,
+    pub subtype: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub contents: Option<String>,
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfFormField {
+    pub field_object: PdfObjectRef,
+    pub name: String,
+    pub field_type: String,
+    pub value: String,
+    pub page: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfStructureElement {
+    pub object: PdfObjectRef,
+    pub parent_path: Vec<PdfObjectRef>,
+    pub role: String,
+    pub page_object: Option<PdfObjectRef>,
+    pub mcids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfMetadataEntry {
+    pub object: Option<PdfObjectRef>,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfOutline {
+    pub object: PdfObjectRef,
+    pub parent_path: Vec<PdfObjectRef>,
+    pub title: String,
+    pub destination_object: Option<PdfObjectRef>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfPageLabel {
+    pub start_page_index: u32,
+    pub prefix: String,
+    pub style: String,
+    pub start_number: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfAttachment {
+    pub name: String,
+    pub file_spec_object: Option<PdfObjectRef>,
+    pub stream_object: Option<PdfObjectRef>,
+    pub byte_length: u64,
+}
+
 /// Stable, pre-Markdown evidence for one detected table.
 #[derive(Debug, Clone)]
 pub struct StructuredTable {
@@ -152,13 +265,36 @@ pub struct StructuredTable {
     pub item_indices: Vec<u32>,
 }
 
+/// Explicit edge between native, interpreted and derived evidence.
+#[derive(Debug, Clone, Default)]
+pub struct PdfEvidenceLink {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+}
+
 /// Stable, pre-Markdown evidence for one PDF page.
 #[derive(Debug, Clone)]
 pub struct StructuredPage {
     /// 0-indexed page number.
     pub page: u32,
+    /// Object number of the native PDF page dictionary.
+    /// Unlike the ordinal `page`, this is identity from the PDF object graph.
+    pub page_xref: u32,
+    /// Generation number paired with `page_xref` in the native object ID.
+    pub page_xref_generation: u16,
     /// Visible CropBox (or MediaBox) as `[x0, y0, x1, y1]` in PDF points.
     pub page_box: Option<[f32; 4]>,
+    /// Inherited MediaBox, before CropBox selection.
+    pub media_box: Option<[f32; 4]>,
+    /// Inherited CropBox, when explicitly present.
+    pub crop_box: Option<[f32; 4]>,
+    /// Inherited BleedBox, when present.
+    pub bleed_box: Option<[f32; 4]>,
+    /// Inherited TrimBox, when present.
+    pub trim_box: Option<[f32; 4]>,
+    /// Inherited ArtBox, when present.
+    pub art_box: Option<[f32; 4]>,
     pub rotation: i32,
     pub needs_ocr: bool,
     pub ocr_reasons: Vec<String>,
@@ -167,14 +303,25 @@ pub struct StructuredPage {
     pub lines: Vec<PdfLine>,
     /// Every Image XObject placement painted on the page, in paint order.
     pub images: Vec<PdfImage>,
+    /// Native annotation dictionaries, including links and widgets.
+    pub annotations: Vec<PdfAnnotation>,
     /// MCID and resolved tagged-PDF role for this page.
     pub tagged_roles: Vec<(i64, String)>,
     pub tables: Vec<StructuredTable>,
+    pub evidence_links: Vec<PdfEvidenceLink>,
 }
 
 /// Structured extraction result. Markdown is deliberately not the source of these fields.
 #[derive(Debug, Clone)]
 pub struct StructuredPagesResult {
+    pub schema_version: String,
+    pub capabilities: Vec<String>,
+    pub form_fields: Vec<PdfFormField>,
+    pub structure_elements: Vec<PdfStructureElement>,
+    pub metadata: Vec<PdfMetadataEntry>,
+    pub outlines: Vec<PdfOutline>,
+    pub page_labels: Vec<PdfPageLabel>,
+    pub attachments: Vec<PdfAttachment>,
     pub pages: Vec<StructuredPage>,
 }
 
@@ -225,6 +372,8 @@ pub struct TextItem {
     /// colour for stroke-only text render modes (`Tr 1`/`Tr 5`). `None` when
     /// the colour could not be resolved to RGB.
     pub color: Option<Rgb>,
+    /// Ordered native sources retained through splitting and merging.
+    pub source_locators: Vec<PdfSourceLocator>,
 }
 
 /// A line of text (grouped text items)

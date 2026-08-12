@@ -84,11 +84,28 @@ console.log('  extractTextWithPositions with pages: OK');
 console.log('Testing extractStructuredPages...');
 const tableFixture = readFileSync('../tests/fixtures/forecast_table_chart.pdf');
 const structured = extractStructuredPages(tableFixture);
+assert.equal(structured.schemaVersion, 'pdf-inspector.structured.v3');
+assert.ok(structured.capabilities.includes('native_text_provenance'));
+assert.ok(structured.capabilities.includes('read_only'));
 assert.ok(structured.pages.length > 0);
 assert.ok(structured.pages[0].pageBox.length === 4);
+assert.ok(structured.pages[0].pageXref > 0);
+assert.equal(structured.pages[0].pageXrefGeneration, 0);
 assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].items.some(item => item.sourceLocators.length > 0));
+const sourcedItem = structured.pages[0].items.find(item => item.sourceLocators.length > 0);
+assert.equal(sourcedItem.sourceLocators[0].pageObject.object, structured.pages[0].pageXref);
+assert.ok(sourcedItem.sourceLocators[0].contentStream.object > 0);
+assert.ok(Buffer.isBuffer(sourcedItem.sourceLocators[0].rawBytes));
+assert.ok(sourcedItem.sourceLocators[0].decodedText.length > 0);
+assert.equal(sourcedItem.sourceLocators[0].textMatrix.length, 6);
+assert.equal(sourcedItem.sourceLocators[0].ctm.length, 6);
 assert.ok(structured.pages[0].tables.length > 0);
 assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
+if (structured.pages[0].images.length > 0) {
+  assert.ok(structured.pages[0].images[0].resourcePath.length > 0);
+  assert.ok(structured.pages[0].images[0].paintSource.pageObject.object > 0);
+}
 assert.ok('mcid' in structured.pages[0].items[0]);
 console.log('  extractStructuredPages: OK');
 

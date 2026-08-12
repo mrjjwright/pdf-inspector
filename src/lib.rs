@@ -36,6 +36,7 @@ pub mod detector;
 pub mod extractor;
 pub mod glyph_names;
 pub mod markdown;
+mod native_evidence;
 pub mod process_mode;
 pub mod structure_tree;
 pub mod tables;
@@ -58,8 +59,9 @@ pub use markdown::{
 };
 pub use process_mode::ProcessMode;
 pub use types::{
-    LayoutComplexity, PdfImage, PdfLine, PdfRect, Rgb, StructuredPage, StructuredPagesResult,
-    StructuredTable, TextItem,
+    LayoutComplexity, PdfAnnotation, PdfAttachment, PdfEvidenceLink, PdfFormField, PdfImage,
+    PdfLine, PdfMetadataEntry, PdfObjectRef, PdfOutline, PdfPageLabel, PdfRect, PdfSourceLocator,
+    PdfStructureElement, Rgb, StructuredPage, StructuredPagesResult, StructuredTable, TextItem,
 };
 
 use lopdf::Document;
@@ -796,7 +798,14 @@ pub fn extract_structured_pages_mem(
         if page_1idx > page_count {
             result.push(StructuredPage {
                 page: page_result.page,
+                page_xref: 0,
+                page_xref_generation: 0,
                 page_box: None,
+                media_box: None,
+                crop_box: None,
+                bleed_box: None,
+                trim_box: None,
+                art_box: None,
                 rotation: 0,
                 needs_ocr: page_result.needs_ocr,
                 ocr_reasons: page_result.ocr_reason.into_iter().collect(),
@@ -804,8 +813,10 @@ pub fn extract_structured_pages_mem(
                 rects: Vec::new(),
                 lines: Vec::new(),
                 images: Vec::new(),
+                annotations: Vec::new(),
                 tagged_roles: Vec::new(),
                 tables: Vec::new(),
+                evidence_links: Vec::new(),
             });
             continue;
         }
@@ -849,7 +860,7 @@ pub fn extract_structured_pages_mem(
         } else {
             ("heuristic", heuristic)
         };
-        let tables = detected
+        let tables: Vec<StructuredTable> = detected
             .into_iter()
             .filter(|table| table.kind == tables::TableKind::Data)
             .map(|table| StructuredTable {
@@ -869,17 +880,24 @@ pub fn extract_structured_pages_mem(
             .get(&page_1idx)
             .map(|&id| extractor::extract_page_images(&doc, id, page_1idx))
             .unwrap_or_default();
+        let annotations = page_ids
+            .get(&page_1idx)
+            .map(|&id| extractor::extract_page_annotations(&doc, id))
+            .unwrap_or_default();
 
-        let page_box = page_ids
-            .get(&page_1idx)
-            .and_then(|&id| extractor::get_page_box(&doc, id))
-            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let rotation = page_ids
-            .get(&page_1idx)
-            .and_then(|&id| doc.get_dictionary(id).ok())
-            .and_then(|dict| dict.get(b"Rotate").ok())
-            .and_then(|value| value.as_i64().ok())
-            .unwrap_or(0) as i32;
+        let page_id = page_ids.get(&page_1idx).copied();
+        let box_for = |key: &[u8]| {
+            page_id
+                .and_then(|id| extractor::get_page_box_named(&doc, id, key))
+                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])
+        };
+        let media_box = box_for(b"MediaBox");
+        let crop_box = box_for(b"CropBox");
+        let bleed_box = box_for(b"BleedBox");
+        let trim_box = box_for(b"TrimBox");
+        let art_box = box_for(b"ArtBox");
+        let page_box = crop_box.or(media_box);
+        let rotation = page_id.map_or(0, |id| extractor::get_page_rotation(&doc, id));
         let mut tagged_roles: Vec<(i64, String)> = roles
             .get(&page_1idx)
             .into_iter()
@@ -888,9 +906,49 @@ pub fn extract_structured_pages_mem(
             .collect();
         tagged_roles.sort_by_key(|(mcid, _)| *mcid);
 
+        let mut evidence_links = Vec::new();
+        for (item_index, item) in items.iter().enumerate() {
+            for source in &item.source_locators {
+                let stream = source
+                    .content_stream
+                    .map(|object| format!("{}:{}", object.object, object.generation))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let operand = source
+                    .operand_index
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                evidence_links.push(PdfEvidenceLink {
+                    from: format!("interpreted:textItem:{item_index}"),
+                    to: format!(
+                        "native:page:{}:{}/stream:{stream}/operation:{}/operand:{operand}",
+                        source.page_object.object,
+                        source.page_object.generation,
+                        source.operation_index
+                    ),
+                    relation: "derivedFrom".to_string(),
+                });
+            }
+        }
+        for (table_index, table) in tables.iter().enumerate() {
+            for item_index in &table.item_indices {
+                evidence_links.push(PdfEvidenceLink {
+                    from: format!("derived:table:{table_index}"),
+                    to: format!("interpreted:textItem:{item_index}"),
+                    relation: "uses".to_string(),
+                });
+            }
+        }
+
         result.push(StructuredPage {
             page: page_result.page,
+            page_xref: page_ids.get(&page_1idx).map_or(0, |id| id.0),
+            page_xref_generation: page_ids.get(&page_1idx).map_or(0, |id| id.1),
             page_box,
+            media_box,
+            crop_box,
+            bleed_box,
+            trim_box,
+            art_box,
             rotation,
             needs_ocr: page_result.needs_ocr,
             ocr_reasons: page_result.ocr_reason.into_iter().collect(),
@@ -898,12 +956,56 @@ pub fn extract_structured_pages_mem(
             rects,
             lines,
             images,
+            annotations,
             tagged_roles,
             tables,
+            evidence_links,
         });
     }
 
-    Ok(StructuredPagesResult { pages: result })
+    let page_map: HashMap<lopdf::ObjectId, u32> = page_ids
+        .iter()
+        .map(|(&page, &object)| (object, page))
+        .collect();
+    let (_, form_fields) = extractor::extract_form_fields_with_evidence(&doc, &page_map);
+    let structure_elements = structure_tree::extract_structure_evidence(&doc);
+    let metadata = native_evidence::metadata(&doc);
+    let outlines = native_evidence::outlines(&doc);
+    let page_labels = native_evidence::page_labels(&doc);
+    let attachments = native_evidence::attachments(&doc);
+    Ok(StructuredPagesResult {
+        schema_version: "pdf-inspector.structured.v3".to_string(),
+        capabilities: vec![
+            "native_page_identity",
+            "native_text_provenance",
+            "raw_text_operands",
+            "text_graphics_state",
+            "nested_form_text_provenance",
+            "tagged_roles",
+            "structure_element_identity",
+            "image_xobject_identity",
+            "image_resource_path",
+            "inline_image_locator",
+            "annotations",
+            "acroform_field_identity",
+            "document_metadata",
+            "outlines",
+            "page_labels",
+            "embedded_files",
+            "evidence_links",
+            "read_only",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        form_fields,
+        structure_elements,
+        metadata,
+        outlines,
+        page_labels,
+        attachments,
+        pages: result,
+    })
 }
 
 /// Path-based wrapper for [`extract_pages_markdown_mem`].

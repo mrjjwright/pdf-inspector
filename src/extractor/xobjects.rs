@@ -3,7 +3,7 @@
 use super::fonts::descriptor_style_flags;
 use crate::text_utils::{effective_font_size, expand_ligatures, is_bold_font, is_italic_font};
 use crate::tounicode::FontCMaps;
-use crate::types::{ItemType, Rgb, TextItem};
+use crate::types::{ItemType, PdfObjectRef, PdfSourceLocator, Rgb, TextItem};
 use lopdf::{Document, Encoding, Object, ObjectId};
 use std::collections::HashMap;
 
@@ -14,6 +14,30 @@ use super::fonts::{
     CMapDecisionCache, FontStyleCache,
 };
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
+
+#[allow(clippy::too_many_arguments)]
+fn form_text_source(
+    base: &PdfSourceLocator,
+    operand_index: Option<u32>,
+    raw_bytes: Vec<u8>,
+    decoded_text: String,
+    text_matrix: [f32; 6],
+    ctm: [f32; 6],
+    font_resource: &str,
+    font_size: f32,
+    fill_color: Option<Rgb>,
+) -> PdfSourceLocator {
+    let mut source = base.clone();
+    source.operand_index = operand_index;
+    source.raw_bytes = raw_bytes;
+    source.decoded_text = decoded_text;
+    source.text_matrix = Some(text_matrix);
+    source.ctm = Some(ctm);
+    source.font_resource = font_resource.to_string();
+    source.font_size = font_size;
+    source.fill_color = fill_color;
+    source
+}
 
 const MAX_FORM_XOBJECT_DEPTH: u8 = 5;
 
@@ -131,7 +155,7 @@ fn form_matrix(form_dict: &lopdf::Dictionary) -> [f32; 6] {
 /// a placement rect here matches the `[Image: …]` placeholder item the text
 /// pipeline emits for the same `Do`. Images painted inside Form XObjects are
 /// reported in page coordinates, with the form's own `Matrix` applied.
-/// Inline images (`BI`/`ID`/`EI`) have no cross-reference id and are not listed.
+/// Inline images use their containing stream and `BI` operation as identity.
 pub(crate) fn extract_page_images(
     doc: &Document,
     page_id: ObjectId,
@@ -146,26 +170,65 @@ pub(crate) fn extract_page_images(
         return Vec::new();
     };
     let xobjects = get_page_xobjects(doc, page_id);
+    let mut candidate_sources = Vec::new();
+    for stream_id in doc.get_page_contents(page_id) {
+        let Some(stream) = doc
+            .get_object(stream_id)
+            .ok()
+            .and_then(|value| value.as_stream().ok())
+        else {
+            continue;
+        };
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        let Ok(stream_content) = Content::decode(&data) else {
+            continue;
+        };
+        candidate_sources.extend((0..stream_content.operations.len()).map(|operation_index| {
+            PdfSourceLocator {
+                page_object: page_id.into(),
+                container_path: vec![page_id.into()],
+                content_stream: Some(stream_id.into()),
+                operation_index: operation_index as u32,
+                ..Default::default()
+            }
+        }));
+    }
+    let operation_sources = if candidate_sources.len() == content.operations.len() {
+        candidate_sources
+    } else {
+        Vec::new()
+    };
     let mut images = Vec::new();
     walk_images(
         doc,
         &content,
         &xobjects,
         &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        page_id,
         page_num,
         0,
+        vec![page_id.into()],
+        Vec::new(),
+        &operation_sources,
         &mut images,
     );
     images
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_images(
     doc: &Document,
     content: &lopdf::content::Content,
     xobjects: &HashMap<String, XObjectType>,
     base_ctm: &[f32; 6],
+    page_id: ObjectId,
     page_num: u32,
     depth: u8,
+    container_path: Vec<PdfObjectRef>,
+    resource_path: Vec<String>,
+    operation_sources: &[PdfSourceLocator],
     images: &mut Vec<crate::types::PdfImage>,
 ) {
     use lopdf::content::Content;
@@ -173,7 +236,7 @@ fn walk_images(
     let mut ctm = *base_ctm;
     let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
 
-    for op in &content.operations {
+    for (operation_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
             "q" => ctm_stack.push(ctm),
             "Q" => {
@@ -197,7 +260,20 @@ fn walk_images(
                 let xobj_name = String::from_utf8_lossy(name).to_string();
                 match xobjects.get(&xobj_name) {
                     Some(XObjectType::Image(image_id)) => {
-                        if let Some(image) = image_placement(doc, *image_id, &ctm, page_num) {
+                        let mut path = resource_path.clone();
+                        path.push(xobj_name);
+                        let paint_source = operation_sources
+                            .get(operation_index)
+                            .cloned()
+                            .unwrap_or_else(|| PdfSourceLocator {
+                                page_object: page_id.into(),
+                                container_path: container_path.clone(),
+                                operation_index: operation_index as u32,
+                                ..Default::default()
+                            });
+                        if let Some(image) =
+                            image_placement(doc, *image_id, &ctm, page_num, path, paint_source)
+                        {
                             images.push(image);
                         }
                     }
@@ -215,18 +291,65 @@ fn walk_images(
                             continue;
                         };
                         let nested_ctm = multiply_matrices(&form_matrix(&stream.dict), &ctm);
+                        let mut nested_path = container_path.clone();
+                        nested_path.push((*form_id).into());
+                        let nested_sources: Vec<PdfSourceLocator> = (0..nested.operations.len())
+                            .map(|operation_index| PdfSourceLocator {
+                                page_object: page_id.into(),
+                                container_path: nested_path.clone(),
+                                content_stream: Some((*form_id).into()),
+                                operation_index: operation_index as u32,
+                                ..Default::default()
+                            })
+                            .collect();
                         walk_images(
                             doc,
                             &nested,
                             &get_form_xobjects(doc, &stream.dict),
                             &nested_ctm,
+                            page_id,
                             page_num,
                             depth + 1,
+                            nested_path,
+                            {
+                                let mut path = resource_path.clone();
+                                path.push(xobj_name);
+                                path
+                            },
+                            &nested_sources,
                             images,
                         );
                     }
                     None => {}
                 }
+            }
+            "BI" => {
+                let (x, y, width, height) = image_bbox_from_ctm(&ctm);
+                let mut path = resource_path.clone();
+                path.push(format!("inline[{operation_index}]"));
+                images.push(crate::types::PdfImage {
+                    xref: 0,
+                    xref_generation: 0,
+                    resource_path: path,
+                    paint_source: operation_sources
+                        .get(operation_index)
+                        .cloned()
+                        .unwrap_or_else(|| PdfSourceLocator {
+                            page_object: page_id.into(),
+                            container_path: container_path.clone(),
+                            operation_index: operation_index as u32,
+                            ..Default::default()
+                        }),
+                    is_inline: true,
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                    byte_length: 0,
+                    page: page_num,
+                });
             }
             _ => {}
         }
@@ -239,6 +362,8 @@ fn image_placement(
     image_id: ObjectId,
     ctm: &[f32; 6],
     page_num: u32,
+    resource_path: Vec<String>,
+    paint_source: PdfSourceLocator,
 ) -> Option<crate::types::PdfImage> {
     let Ok(Object::Stream(stream)) = doc.get_object(image_id) else {
         return None;
@@ -255,6 +380,10 @@ fn image_placement(
     };
     Some(crate::types::PdfImage {
         xref: image_id.0,
+        xref_generation: image_id.1,
+        resource_path,
+        paint_source,
+        is_inline: false,
         x,
         y,
         width,
@@ -267,8 +396,10 @@ fn image_placement(
 }
 
 /// Extract text items from a Form XObject
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_form_xobject_text(
     doc: &Document,
+    page_id: ObjectId,
     form_id: ObjectId,
     page_num: u32,
     font_cmaps: &FontCMaps,
@@ -278,6 +409,7 @@ pub(crate) fn extract_form_xobject_text(
 ) -> Vec<TextItem> {
     extract_form_xobject_text_inner(
         doc,
+        page_id,
         form_id,
         page_num,
         font_cmaps,
@@ -285,12 +417,14 @@ pub(crate) fn extract_form_xobject_text(
         cmap_decisions,
         style_cache,
         0,
+        vec![page_id.into(), form_id.into()],
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn extract_form_xobject_text_inner(
     doc: &Document,
+    page_id: ObjectId,
     form_id: ObjectId,
     page_num: u32,
     font_cmaps: &FontCMaps,
@@ -298,6 +432,7 @@ fn extract_form_xobject_text_inner(
     cmap_decisions: &mut CMapDecisionCache,
     style_cache: &mut FontStyleCache,
     depth: u8,
+    container_path: Vec<PdfObjectRef>,
 ) -> Vec<TextItem> {
     use lopdf::content::Content;
 
@@ -397,7 +532,15 @@ fn extract_form_xobject_text_inner(
     let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
     let mut color_stack: Vec<Option<Rgb>> = Vec::new();
 
-    for op in &content.operations {
+    for (operation_index, op) in content.operations.iter().enumerate() {
+        let source_for = |operand_index| PdfSourceLocator {
+            page_object: page_id.into(),
+            container_path: container_path.clone(),
+            content_stream: Some(form_id.into()),
+            operation_index: operation_index as u32,
+            operand_index,
+            ..Default::default()
+        };
         match op.operator.as_str() {
             "q" => {
                 ctm_stack.push(ctm);
@@ -429,6 +572,7 @@ fn extract_form_xobject_text_inner(
                                 if depth < MAX_FORM_XOBJECT_DEPTH {
                                     let nested_items = extract_form_xobject_text_inner(
                                         doc,
+                                        page_id,
                                         *nested_id,
                                         page_num,
                                         font_cmaps,
@@ -436,6 +580,11 @@ fn extract_form_xobject_text_inner(
                                         cmap_decisions,
                                         style_cache,
                                         depth + 1,
+                                        {
+                                            let mut path = container_path.clone();
+                                            path.push((*nested_id).into());
+                                            path
+                                        },
                                     );
                                     items.extend(nested_items);
                                 }
@@ -463,6 +612,7 @@ fn extract_form_xobject_text_inner(
                                     item_type: ItemType::Image,
                                     mcid: None,
                                     color: None,
+                                    source_locators: vec![source_for(None)],
                                 });
                             }
                             None => {}
@@ -620,6 +770,19 @@ fn extract_form_xobject_text_inner(
                                 item_type: ItemType::Text,
                                 mcid: None,
                                 color: fill_color,
+                                source_locators: vec![form_text_source(
+                                    &source_for(None),
+                                    None,
+                                    get_operand_bytes(&op.operands[0])
+                                        .unwrap_or_default()
+                                        .to_vec(),
+                                    text.clone(),
+                                    text_matrix,
+                                    ctm,
+                                    &current_font,
+                                    current_font_size,
+                                    fill_color,
+                                )],
                             });
                         }
                     }
@@ -640,11 +803,13 @@ fn extract_form_xobject_text_inner(
                         };
                         let column_gap_threshold = space_threshold * 4.0;
 
-                        let mut sub_items: Vec<(String, f32, f32)> = Vec::new();
+                        let mut sub_items: Vec<(String, f32, f32, Vec<PdfSourceLocator>)> =
+                            Vec::new();
                         let mut current_text = String::new();
+                        let mut current_sources = Vec::new();
                         let mut sub_start_width_ts: f32 = 0.0;
                         let mut total_width_ts: f32 = 0.0;
-                        for element in array {
+                        for (operand_index, element) in array.iter().enumerate() {
                             match element {
                                 Object::Integer(n) => {
                                     let n_val = *n as f32;
@@ -657,6 +822,7 @@ fn extract_form_xobject_text_inner(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -683,6 +849,7 @@ fn extract_form_xobject_text_inner(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -725,11 +892,27 @@ fn extract_form_xobject_text_inner(
                                     &font_widths,
                                 ) {
                                     current_text.push_str(&text);
+                                    current_sources.push(form_text_source(
+                                        &source_for(Some(operand_index as u32)),
+                                        Some(operand_index as u32),
+                                        get_operand_bytes(element).unwrap_or_default().to_vec(),
+                                        text,
+                                        text_matrix,
+                                        ctm,
+                                        &current_font,
+                                        current_font_size,
+                                        fill_color,
+                                    ));
                                 }
                             }
                         }
                         if !fill_is_white && !current_text.trim().is_empty() {
-                            sub_items.push((current_text, sub_start_width_ts, total_width_ts));
+                            sub_items.push((
+                                current_text,
+                                sub_start_width_ts,
+                                total_width_ts,
+                                current_sources,
+                            ));
                         }
                         if !sub_items.is_empty() {
                             let combined = multiply_matrices(&text_matrix, &ctm);
@@ -744,7 +927,7 @@ fn extract_form_xobject_text_inner(
                                 .copied()
                                 .unwrap_or((false, false));
                             let scale_x = text_matrix[0] * ctm[0] + text_matrix[1] * ctm[2];
-                            for (text, start_w, end_w) in &sub_items {
+                            for (text, start_w, end_w, sources) in &sub_items {
                                 let offset_tm = [
                                     text_matrix[0],
                                     text_matrix[1],
@@ -777,6 +960,7 @@ fn extract_form_xobject_text_inner(
                                     item_type: ItemType::Text,
                                     mcid: None,
                                     color: fill_color,
+                                    source_locators: sources.clone(),
                                 });
                             }
                         }

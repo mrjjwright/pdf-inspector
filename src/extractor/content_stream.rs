@@ -7,7 +7,7 @@ use crate::text_utils::{
     decode_text_string, effective_font_size, expand_ligatures, is_bold_font, is_italic_font,
 };
 use crate::tounicode::FontCMaps;
-use crate::types::{ItemType, PageExtraction, PdfLine, PdfRect, Rgb, TextItem};
+use crate::types::{ItemType, PageExtraction, PdfLine, PdfRect, PdfSourceLocator, Rgb, TextItem};
 use crate::PdfError;
 use log::trace;
 use lopdf::{Document, Encoding, Object, ObjectId};
@@ -70,6 +70,40 @@ fn glyph_color(
     } else {
         fill_color
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_source(
+    base: &PdfSourceLocator,
+    operand_index: Option<u32>,
+    raw_bytes: Vec<u8>,
+    decoded_text: String,
+    text_matrix: [f32; 6],
+    ctm: [f32; 6],
+    font_resource: &str,
+    font_size: f32,
+    text_render_mode: i32,
+    char_spacing: f32,
+    word_spacing: f32,
+    text_rise: f32,
+    fill_color: Option<Rgb>,
+    stroke_color: Option<Rgb>,
+) -> PdfSourceLocator {
+    let mut source = base.clone();
+    source.operand_index = operand_index;
+    source.raw_bytes = raw_bytes;
+    source.decoded_text = decoded_text;
+    source.text_matrix = Some(text_matrix);
+    source.ctm = Some(ctm);
+    source.font_resource = font_resource.to_string();
+    source.font_size = font_size;
+    source.text_render_mode = text_render_mode;
+    source.char_spacing = char_spacing;
+    source.word_spacing = word_spacing;
+    source.text_rise = text_rise;
+    source.fill_color = fill_color;
+    source.stroke_color = stroke_color;
+    source
 }
 
 /// Record the colours a paint operator used on the `re` rects it painted.
@@ -353,24 +387,62 @@ fn extract_page_text_items_impl(
     // Get XObjects (images) from page resources
     let xobjects = get_page_xobjects(doc, page_id);
 
-    // Get content
-    let content_data = doc
-        .get_page_content(page_id)
-        .map_err(|e| PdfError::Parse(e.to_string()))?;
-
-    // Strip PDF comments (% to end of line) from the content stream.
-    // Some PDF generators (e.g. PD4ML) embed comments that confuse lopdf's
-    // Content::decode parser, causing it to skip operators like ET and Q.
-    let content_data = strip_pdf_comments(&content_data);
-
-    let content = Content::decode(&content_data).map_err(|e| PdfError::Parse(e.to_string()))?;
+    // Keep the existing combined-stream decode semantics, while separately
+    // decoding each stream to map operations back to native stream identity.
+    // A few real PDFs split malformed tokens across stream boundaries; the
+    // combined decoder recovers those exactly as the historical extractor did.
+    let mut combined_data = Vec::new();
+    let mut candidate_sources = Vec::new();
+    for stream_id in doc.get_page_contents(page_id) {
+        let stream = doc
+            .get_object(stream_id)
+            .and_then(Object::as_stream)
+            .map_err(|e| PdfError::Parse(e.to_string()))?;
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        combined_data.extend_from_slice(&data);
+        combined_data.push(b'\n');
+        if let Ok(decoded) = Content::decode(&strip_pdf_comments(&data)) {
+            for operation_index in 0..decoded.operations.len() {
+                candidate_sources.push(PdfSourceLocator {
+                    page_object: page_id.into(),
+                    container_path: vec![page_id.into()],
+                    content_stream: Some(stream_id.into()),
+                    operation_index: operation_index as u32,
+                    operand_index: None,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let operations = Content::decode(&strip_pdf_comments(&combined_data))
+        .map_err(|e| PdfError::Parse(e.to_string()))?
+        .operations;
+    let operation_sources = if candidate_sources.len() == operations.len() {
+        candidate_sources
+    } else {
+        // Preserve compatibility for malformed cross-stream tokens. Their
+        // stream cannot be named honestly after recovery, but page and global
+        // operation identity remain explicit.
+        (0..operations.len())
+            .map(|operation_index| PdfSourceLocator {
+                page_object: page_id.into(),
+                container_path: vec![page_id.into()],
+                content_stream: None,
+                operation_index: operation_index as u32,
+                operand_index: None,
+                ..Default::default()
+            })
+            .collect()
+    };
 
     const MAX_OPERATIONS: usize = 1_000_000;
-    if content.operations.len() > MAX_OPERATIONS {
+    if operations.len() > MAX_OPERATIONS {
         log::warn!(
             "page {}: skipping extraction — {} operations exceeds limit ({})",
             page_num,
-            content.operations.len(),
+            operations.len(),
             MAX_OPERATIONS
         );
         return Ok(((Vec::new(), Vec::new(), Vec::new()), false, false));
@@ -436,7 +508,12 @@ fn extract_page_text_items_impl(
         stack.iter().rev().find_map(|e| e.mcid)
     }
 
-    for op in &content.operations {
+    for (op, operation_source) in operations.iter().zip(&operation_sources) {
+        let source_for = |operand_index| {
+            let mut source = operation_source.clone();
+            source.operand_index = operand_index;
+            source
+        };
         trace!("{} {:?}", op.operator, op.operands);
         match op.operator.as_str() {
             "q" => {
@@ -747,6 +824,24 @@ fn extract_page_text_items_impl(
                                 item_type: ItemType::Text,
                                 mcid: current_mcid(&marked_content_stack),
                                 color: glyph_color(text_rendering_mode, fill_color, stroke_color),
+                                source_locators: vec![text_source(
+                                    operation_source,
+                                    None,
+                                    get_operand_bytes(&op.operands[0])
+                                        .unwrap_or_default()
+                                        .to_vec(),
+                                    text.clone(),
+                                    text_matrix,
+                                    ctm,
+                                    &current_font,
+                                    current_font_size,
+                                    text_rendering_mode,
+                                    char_spacing,
+                                    word_spacing,
+                                    text_rise,
+                                    fill_color,
+                                    stroke_color,
+                                )],
                             });
                         }
                     }
@@ -776,12 +871,14 @@ fn extract_page_text_items_impl(
                         let column_gap_threshold = space_threshold * 4.0;
 
                         // Track sub-items for column-gap splitting:
-                        // (text, start_width_ts, end_width_ts)
-                        let mut sub_items: Vec<(String, f32, f32)> = Vec::new();
+                        // (text, start width, end width, native text operands)
+                        let mut sub_items: Vec<(String, f32, f32, Vec<PdfSourceLocator>)> =
+                            Vec::new();
                         let mut current_text = String::new();
+                        let mut current_sources = Vec::new();
                         let mut sub_start_width_ts: f32 = 0.0;
                         let mut total_width_ts: f32 = 0.0;
-                        for element in array {
+                        for (operand_index, element) in array.iter().enumerate() {
                             match element {
                                 Object::Integer(n) => {
                                     let n_val = *n as f32;
@@ -795,6 +892,7 @@ fn extract_page_text_items_impl(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -821,6 +919,7 @@ fn extract_page_text_items_impl(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -863,12 +962,33 @@ fn extract_page_text_items_impl(
                                     &font_widths,
                                 ) {
                                     current_text.push_str(&text);
+                                    current_sources.push(text_source(
+                                        operation_source,
+                                        Some(operand_index as u32),
+                                        get_operand_bytes(element).unwrap_or_default().to_vec(),
+                                        text,
+                                        text_matrix,
+                                        ctm,
+                                        &current_font,
+                                        current_font_size,
+                                        text_rendering_mode,
+                                        char_spacing,
+                                        word_spacing,
+                                        text_rise,
+                                        fill_color,
+                                        stroke_color,
+                                    ));
                                 }
                             }
                         }
                         // Flush remaining text
                         if !is_invisible && !current_text.trim().is_empty() {
-                            sub_items.push((current_text, sub_start_width_ts, total_width_ts));
+                            sub_items.push((
+                                current_text,
+                                sub_start_width_ts,
+                                total_width_ts,
+                                current_sources,
+                            ));
                         }
                         // Emit one TextItem per sub-item
                         if !sub_items.is_empty() {
@@ -889,7 +1009,7 @@ fn extract_page_text_items_impl(
                                 .copied()
                                 .unwrap_or((false, false));
                             let scale_x = text_matrix[0] * ctm[0] + text_matrix[1] * ctm[2];
-                            for (text, start_w, end_w) in &sub_items {
+                            for (text, start_w, end_w, sources) in &sub_items {
                                 let offset_tm = [
                                     text_matrix[0],
                                     text_matrix[1],
@@ -927,6 +1047,7 @@ fn extract_page_text_items_impl(
                                         fill_color,
                                         stroke_color,
                                     ),
+                                    source_locators: sources.clone(),
                                 });
                             }
                         }
@@ -1026,6 +1147,24 @@ fn extract_page_text_items_impl(
                                 item_type: ItemType::Text,
                                 mcid: current_mcid(&marked_content_stack),
                                 color: glyph_color(text_rendering_mode, fill_color, stroke_color),
+                                source_locators: vec![text_source(
+                                    operation_source,
+                                    None,
+                                    get_operand_bytes(&op.operands[0])
+                                        .unwrap_or_default()
+                                        .to_vec(),
+                                    text.clone(),
+                                    text_matrix,
+                                    ctm,
+                                    &current_font,
+                                    current_font_size,
+                                    text_rendering_mode,
+                                    char_spacing,
+                                    word_spacing,
+                                    text_rise,
+                                    fill_color,
+                                    stroke_color,
+                                )],
                             });
                         }
                     }
@@ -1072,12 +1211,14 @@ fn extract_page_text_items_impl(
                                         item_type: ItemType::Image,
                                         mcid: current_mcid(&marked_content_stack),
                                         color: None,
+                                        source_locators: vec![source_for(None)],
                                     });
                                 }
                                 XObjectType::Form(form_id) => {
                                     // Extract text from Form XObject
                                     let form_items = extract_form_xobject_text(
                                         doc,
+                                        page_id,
                                         *form_id,
                                         page_num,
                                         font_cmaps,
@@ -1188,6 +1329,22 @@ fn extract_page_text_items_impl(
                                         fill_color,
                                         stroke_color,
                                     ),
+                                    source_locators: vec![text_source(
+                                        operation_source,
+                                        None,
+                                        Vec::new(),
+                                        at.clone(),
+                                        start_tm,
+                                        ctm,
+                                        &current_font,
+                                        current_font_size,
+                                        text_rendering_mode,
+                                        char_spacing,
+                                        word_spacing,
+                                        rise,
+                                        fill_color,
+                                        stroke_color,
+                                    )],
                                 });
                             }
                         }
