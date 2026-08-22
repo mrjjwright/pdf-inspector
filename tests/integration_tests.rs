@@ -288,12 +288,27 @@ fn test_structured_contract_declares_schema_capabilities_and_annotation_identity
         "<< /Type /Annot /Subtype /Link /Rect [70 710 130 730] /Contents (Open site) /A << /S /URI /URI (https://example.com) >> >>",
     ]);
     let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    assert_eq!(result.schema_version, "pdf-inspector.structured.v3");
+    assert_eq!(result.schema_version, "pdf-inspector.structured.v4");
     assert!(result
         .capabilities
         .iter()
         .any(|value| value == "annotations"));
     assert!(result.capabilities.iter().any(|value| value == "read_only"));
+    assert!(result
+        .capabilities
+        .iter()
+        .any(|value| value == "inferred_paragraphs"));
+    assert_eq!(result.pages[0].paragraphs.len(), 1);
+    assert_eq!(
+        result.pages[0].paragraphs[0].text,
+        "Linked https://example.com"
+    );
+    assert_eq!(result.pages[0].paragraphs[0].item_indices, vec![0, 1]);
+    assert!(result.pages[0].evidence_links.iter().any(|link| {
+        link.from == "derived:paragraph:0"
+            && link.to == "interpreted:textItem:0"
+            && link.relation == "uses"
+    }));
     let annotation = &result.pages[0].annotations[0];
     assert_eq!(annotation.object.unwrap().object, 6);
     assert_eq!(annotation.subtype, "Link");

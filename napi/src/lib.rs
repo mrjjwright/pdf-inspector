@@ -257,6 +257,16 @@ pub struct StructuredTableJs {
 }
 
 #[napi(object)]
+pub struct StructuredParagraphJs {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub item_indices: Vec<u32>,
+}
+
+#[napi(object)]
 pub struct PdfEvidenceLinkJs {
     pub from: String,
     pub to: String,
@@ -284,6 +294,7 @@ pub struct StructuredPageJs {
     pub images: Vec<PdfImageJs>,
     pub annotations: Vec<PdfAnnotationJs>,
     pub tagged_roles: Vec<TaggedRoleJs>,
+    pub paragraphs: Vec<StructuredParagraphJs>,
     pub tables: Vec<StructuredTableJs>,
     pub evidence_links: Vec<PdfEvidenceLinkJs>,
 }
@@ -694,9 +705,7 @@ pub fn extract_structured_pages(
                     trim_box: page
                         .trim_box
                         .map(|v| v.into_iter().map(f64::from).collect()),
-                    art_box: page
-                        .art_box
-                        .map(|v| v.into_iter().map(f64::from).collect()),
+                    art_box: page.art_box.map(|v| v.into_iter().map(f64::from).collect()),
                     rotation: page.rotation,
                     needs_ocr: page.needs_ocr,
                     ocr_reasons: page.ocr_reasons,
@@ -762,6 +771,18 @@ pub fn extract_structured_pages(
                         .tagged_roles
                         .into_iter()
                         .map(|(mcid, role)| TaggedRoleJs { mcid, role })
+                        .collect(),
+                    paragraphs: page
+                        .paragraphs
+                        .into_iter()
+                        .map(|paragraph| StructuredParagraphJs {
+                            text: paragraph.text,
+                            x: paragraph.x as f64,
+                            y: paragraph.y as f64,
+                            width: paragraph.width as f64,
+                            height: paragraph.height as f64,
+                            item_indices: paragraph.item_indices,
+                        })
                         .collect(),
                     tables: page
                         .tables

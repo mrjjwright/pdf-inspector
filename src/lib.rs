@@ -61,7 +61,8 @@ pub use process_mode::ProcessMode;
 pub use types::{
     LayoutComplexity, PdfAnnotation, PdfAttachment, PdfEvidenceLink, PdfFormField, PdfImage,
     PdfLine, PdfMetadataEntry, PdfObjectRef, PdfOutline, PdfPageLabel, PdfRect, PdfSourceLocator,
-    PdfStructureElement, Rgb, StructuredPage, StructuredPagesResult, StructuredTable, TextItem,
+    PdfStructureElement, Rgb, StructuredPage, StructuredPagesResult, StructuredParagraph,
+    StructuredTable, TextItem,
 };
 
 use lopdf::Document;
@@ -815,6 +816,7 @@ pub fn extract_structured_pages_mem(
                 images: Vec::new(),
                 annotations: Vec::new(),
                 tagged_roles: Vec::new(),
+                paragraphs: Vec::new(),
                 tables: Vec::new(),
                 evidence_links: Vec::new(),
             });
@@ -863,6 +865,7 @@ pub fn extract_structured_pages_mem(
         let tables: Vec<StructuredTable> = detected
             .into_iter()
             .filter(|table| table.kind == tables::TableKind::Data)
+            .filter(|table| structured_table_is_useful(table, basis))
             .map(|table| StructuredTable {
                 basis: basis.to_string(),
                 columns: table.columns,
@@ -905,6 +908,12 @@ pub fn extract_structured_pages_mem(
             .map(|(&mcid, role)| (mcid, format!("{role:?}")))
             .collect();
         tagged_roles.sort_by_key(|(mcid, _)| *mcid);
+        let table_item_indices: std::collections::HashSet<u32> = tables
+            .iter()
+            .flat_map(|table| table.item_indices.iter().copied())
+            .collect();
+        let paragraphs =
+            markdown::infer_structured_paragraphs_excluding(&items, &table_item_indices);
 
         let mut evidence_links = Vec::new();
         for (item_index, item) in items.iter().enumerate() {
@@ -938,6 +947,15 @@ pub fn extract_structured_pages_mem(
                 });
             }
         }
+        for (paragraph_index, paragraph) in paragraphs.iter().enumerate() {
+            for item_index in &paragraph.item_indices {
+                evidence_links.push(PdfEvidenceLink {
+                    from: format!("derived:paragraph:{paragraph_index}"),
+                    to: format!("interpreted:textItem:{item_index}"),
+                    relation: "uses".to_string(),
+                });
+            }
+        }
 
         result.push(StructuredPage {
             page: page_result.page,
@@ -958,6 +976,7 @@ pub fn extract_structured_pages_mem(
             images,
             annotations,
             tagged_roles,
+            paragraphs,
             tables,
             evidence_links,
         });
@@ -974,7 +993,7 @@ pub fn extract_structured_pages_mem(
     let page_labels = native_evidence::page_labels(&doc);
     let attachments = native_evidence::attachments(&doc);
     Ok(StructuredPagesResult {
-        schema_version: "pdf-inspector.structured.v3".to_string(),
+        schema_version: "pdf-inspector.structured.v4".to_string(),
         capabilities: vec![
             "native_page_identity",
             "native_text_provenance",
@@ -993,6 +1012,7 @@ pub fn extract_structured_pages_mem(
             "page_labels",
             "embedded_files",
             "evidence_links",
+            "inferred_paragraphs",
             "read_only",
         ]
         .into_iter()
@@ -1006,6 +1026,115 @@ pub fn extract_structured_pages_mem(
         attachments,
         pages: result,
     })
+}
+
+fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
+    if markdown::is_parallel_prose_table(table) {
+        return false;
+    }
+    let cell_count = table.rows.len() * table.columns.len();
+    if cell_count == 0 {
+        return false;
+    }
+    let filled: Vec<&str> = table
+        .cells
+        .iter()
+        .flatten()
+        .map(|cell| cell.trim())
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    if filled.is_empty() {
+        return false;
+    }
+    let fill_ratio = filled.len() as f32 / cell_count as f32;
+    let average_length = filled
+        .iter()
+        .map(|cell| cell.chars().count())
+        .sum::<usize>() as f32
+        / filled.len() as f32;
+    let maximum_length = filled
+        .iter()
+        .map(|cell| cell.chars().count())
+        .max()
+        .unwrap_or(0);
+    let numeric_cells = filled
+        .iter()
+        .filter(|cell| {
+            let token = cell.trim().trim_matches(|character: char| {
+                matches!(character, '$' | '%' | ',' | '.' | '-' | '+' | '(' | ')')
+            });
+            !token.is_empty() && token.chars().all(|character| character.is_ascii_digit())
+        })
+        .count();
+
+    // Rectangles used for page decoration can enclose several independent
+    // prose columns. The resulting sparse grid has paragraph-sized cells,
+    // unlike a data table whose cells remain compact and regularly occupied.
+    let sparse_long_prose = table.columns.len() >= 3
+        && fill_ratio <= 0.55
+        && average_length > 55.0
+        && maximum_length >= 200;
+    let decorative_rect_grid = basis == "rect"
+        && table.columns.len() >= 5
+        && table.rows.len() >= 5
+        && fill_ratio < 0.65
+        && average_length > 25.0
+        && maximum_length > 120;
+    let sparse_rect_layout =
+        basis == "rect" && table.columns.len() >= 4 && fill_ratio < 0.4 && average_length > 25.0;
+    let small_rect_text_layout = basis == "rect"
+        && table.columns.len() <= 3
+        && table.rows.len() <= 5
+        && numeric_cells == 0
+        && filled.iter().any(|cell| {
+            cell.contains(':')
+                || cell.contains('•')
+                || cell.contains("http://")
+                || cell.contains("https://")
+        });
+    !(sparse_long_prose || decorative_rect_grid || sparse_rect_layout || small_rect_text_layout)
+}
+
+#[cfg(test)]
+mod structured_table_tests {
+    use super::*;
+
+    #[test]
+    fn structured_api_rejects_sparse_rect_grid_of_long_prose() {
+        let long = "This is ordinary manual prose that continues across several visual lines and does not form a data cell. ".repeat(4);
+        let cells = vec![
+            vec![long.clone(), String::new(), long.clone(), String::new()],
+            vec![String::new(), long.clone(), String::new(), long.clone()],
+            vec![long.clone(), String::new(), long, String::new()],
+        ];
+        let table = tables::Table::new(
+            vec![40.0, 180.0, 320.0, 460.0],
+            vec![700.0, 680.0, 660.0],
+            cells,
+            (0..6).collect(),
+        );
+
+        assert!(!structured_table_is_useful(&table, "rect"));
+    }
+
+    #[test]
+    fn structured_api_keeps_dense_real_data_table() {
+        let table = tables::Table::new(
+            vec![40.0, 180.0, 320.0, 460.0],
+            vec![700.0, 680.0, 660.0],
+            vec![
+                vec!["Gas", "Range", "Accuracy", "Temperature"],
+                vec!["Methane", "0-100%", "1%", "-40 to 70 C"],
+                vec!["Oxygen", "0-30%", "0.1%", "-20 to 50 C"],
+            ]
+            .into_iter()
+            .map(|row| row.into_iter().map(str::to_string).collect())
+            .collect(),
+            (0..12).collect(),
+        );
+
+        assert!(structured_table_is_useful(&table, "tagged"));
+    }
 }
 
 /// Path-based wrapper for [`extract_pages_markdown_mem`].
