@@ -125,6 +125,16 @@ pub struct StructuredTableJs {
 }
 
 #[napi(object)]
+pub struct StructuredParagraphJs {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub item_indices: Vec<u32>,
+}
+
+#[napi(object)]
 pub struct StructuredPageJs {
     pub page: u32,
     pub page_box: Option<Vec<f64>>,
@@ -135,6 +145,7 @@ pub struct StructuredPageJs {
     pub rects: Vec<PdfRectJs>,
     pub lines: Vec<PdfLineJs>,
     pub tagged_roles: Vec<TaggedRoleJs>,
+    pub paragraphs: Vec<StructuredParagraphJs>,
     pub tables: Vec<StructuredTableJs>,
 }
 
@@ -403,6 +414,18 @@ pub fn extract_structured_pages(
                         .tagged_roles
                         .into_iter()
                         .map(|(mcid, role)| TaggedRoleJs { mcid, role })
+                        .collect(),
+                    paragraphs: page
+                        .paragraphs
+                        .into_iter()
+                        .map(|paragraph| StructuredParagraphJs {
+                            text: paragraph.text,
+                            x: paragraph.x as f64,
+                            y: paragraph.y as f64,
+                            width: paragraph.width as f64,
+                            height: paragraph.height as f64,
+                            item_indices: paragraph.item_indices,
+                        })
                         .collect(),
                     tables: page
                         .tables

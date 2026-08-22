@@ -33,6 +33,7 @@ pub(crate) use layout::detect_columns;
 use layout::filter_markdown_page_numbers;
 pub(crate) use layout::filter_markdown_page_numbers_with_removed_pages;
 pub(crate) use layout::group_into_lines_with_thresholds;
+pub(crate) use layout::group_into_paragraph_flows_preserving_all_text;
 pub(crate) use layout::group_prefiltered_items_into_lines_with_thresholds_and_charts;
 pub(crate) use layout::group_prefiltered_items_into_lines_with_thresholds_and_regions;
 pub(crate) use layout::is_newspaper_layout;

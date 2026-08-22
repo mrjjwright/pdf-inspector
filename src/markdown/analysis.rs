@@ -557,6 +557,10 @@ pub(crate) fn compute_paragraph_threshold(lines: &[TextLine], base_size: f32) ->
     threshold
 }
 
+pub(crate) fn is_paragraph_break(previous_y: f32, current_y: f32, threshold: f32) -> bool {
+    (previous_y - current_y).abs() > threshold
+}
+
 /// Discover distinct heading font-size tiers in the document.
 /// Returns tiers sorted largest-first (tier 0 = H1, tier 1 = H2, …).
 /// Sizes within 0.5pt are clustered into the same tier. Capped at 4 tiers.

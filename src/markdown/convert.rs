@@ -8,8 +8,8 @@ use crate::types::TextLine;
 
 use super::analysis::{
     bold_heading_level, calculate_font_stats, compute_heading_tiers, compute_paragraph_threshold,
-    detect_header_level, font_size_rarity, has_dot_leaders, is_heading_fragment, is_toc_entry_line,
-    is_toc_marker_heading,
+    detect_header_level, font_size_rarity, has_dot_leaders, is_heading_fragment,
+    is_paragraph_break, is_toc_entry_line, is_toc_marker_heading,
 };
 use super::classify::{format_list_item, is_caption_line, is_list_item, starts_with_bullet_marker};
 use super::heading::classify_heading_sequences;
@@ -918,7 +918,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
         // (newspaper columns emitted sequentially on the same page).
         let y_gap = prev_y - line.y;
         let line_x = line.items.first().map(|i| i.x).unwrap_or(0.0);
-        let is_para_break = y_gap.abs() > para_threshold;
+        let is_para_break = is_paragraph_break(prev_y, line.y, para_threshold);
         // Also break when X jumps significantly at the same Y level on
         // pages with band-split side-by-side layout.  This prevents
         // interleaved left/right band lines from merging into one paragraph.

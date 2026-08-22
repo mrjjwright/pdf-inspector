@@ -105,6 +105,19 @@ pub struct StructuredTable {
     pub item_indices: Vec<u32>,
 }
 
+/// One paragraph inferred from positioned text items by the Markdown layout pipeline.
+#[derive(Debug, Clone)]
+pub struct StructuredParagraph {
+    pub text: String,
+    /// Bounding box in PDF points, with the PDF bottom-left origin.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Indices into the containing page's `items` array.
+    pub item_indices: Vec<u32>,
+}
+
 /// Stable, pre-Markdown evidence for one PDF page.
 #[derive(Debug, Clone)]
 pub struct StructuredPage {
@@ -120,6 +133,8 @@ pub struct StructuredPage {
     pub lines: Vec<PdfLine>,
     /// MCID and resolved tagged-PDF role for this page.
     pub tagged_roles: Vec<(i64, String)>,
+    /// Paragraphs inferred by the same line grouping and gap rule used for Markdown.
+    pub paragraphs: Vec<StructuredParagraph>,
     pub tables: Vec<StructuredTable>,
 }
 

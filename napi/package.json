@@ -45,8 +45,8 @@
     ]
   },
   "scripts": {
-    "build": "napi build --platform --release",
-    "build:debug": "napi build --platform"
+    "build": "napi build --platform --release --output-dir .",
+    "build:debug": "napi build --platform --output-dir ."
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.4.1"

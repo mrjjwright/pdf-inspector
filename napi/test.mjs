@@ -133,6 +133,8 @@ const structured = extractStructuredPages(tableFixture);
 assert.ok(structured.pages.length > 0);
 assert.ok(structured.pages[0].pageBox.length === 4);
 assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].paragraphs.length > 0);
+assert.ok(structured.pages[0].paragraphs[0].itemIndices.length > 0);
 assert.ok(structured.pages[0].tables.length > 0);
 assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
 assert.ok('mcid' in structured.pages[0].items[0]);
