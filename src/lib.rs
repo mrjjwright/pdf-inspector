@@ -1066,6 +1066,10 @@ fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
             !token.is_empty() && token.chars().all(|character| character.is_ascii_digit())
         })
         .count();
+    let alphabetic_cells = filled
+        .iter()
+        .filter(|cell| cell.chars().any(|character| character.is_alphabetic()))
+        .count();
 
     // Rectangles used for page decoration can enclose several independent
     // prose columns. The resulting sparse grid has paragraph-sized cells,
@@ -1092,7 +1096,29 @@ fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
                 || cell.contains("http://")
                 || cell.contains("https://")
         });
-    !(sparse_long_prose || decorative_rect_grid || sparse_rect_layout || small_rect_text_layout)
+    let small_heuristic_text_grid = basis == "heuristic"
+        && table.columns.len() <= 3
+        && table.rows.len() <= 2
+        && numeric_cells == 0
+        && alphabetic_cells == filled.len();
+    let sparse_wide_heuristic_prose = basis == "heuristic"
+        && table.columns.len() >= 4
+        && fill_ratio <= 0.6
+        && alphabetic_cells * 2 >= filled.len();
+    let sparse_heuristic_prose_layout = basis == "heuristic"
+        && (2..=3).contains(&table.columns.len())
+        && table.rows.len() >= 4
+        && fill_ratio <= 0.65
+        && average_length >= 20.0
+        && numeric_cells <= 2
+        && alphabetic_cells * 4 >= filled.len() * 3;
+    !(sparse_long_prose
+        || decorative_rect_grid
+        || sparse_rect_layout
+        || small_rect_text_layout
+        || small_heuristic_text_grid
+        || sparse_wide_heuristic_prose
+        || sparse_heuristic_prose_layout)
 }
 
 #[cfg(test)]
@@ -1134,6 +1160,122 @@ mod structured_table_tests {
         );
 
         assert!(structured_table_is_useful(&table, "tagged"));
+    }
+
+    #[test]
+    fn structured_api_rejects_parallel_multiline_prose_with_uneven_columns() {
+        let cells = vec![
+            vec![
+                "Notre double héritage, alliant l'élégance",
+                "Nous accélérons notre transition",
+                "Cette approche est guidée par notre",
+            ],
+            vec![
+                "française au pragmatisme néerlandais,",
+                "vers une aviation plus durable grâce",
+                "mission de préserver l'authenticité tout",
+            ],
+            vec![
+                "sous-tend un réseau performant reliant",
+                "au renouvellement de notre flotte, à",
+                "en bâtissant un groupe aérien résilient,",
+            ],
+            vec![
+                "l'Europe au reste du Monde. Notre taille",
+                "l'investissement dans les carburants",
+                "inclusif et tourné vers l'avenir.",
+            ],
+            vec![
+                "et notre agilité nous permettent de nous",
+                "d’aviation durable et à des pratiques",
+                "",
+            ],
+            vec![
+                "positionner en tant que leader sur un",
+                "responsables, réduisant ainsi notre",
+                "",
+            ],
+            vec![
+                "marché dynamique et concurrentiel,",
+                "impact environnemental tout en",
+                "",
+            ],
+            vec![
+                "guidés par notre mission de connecter",
+                "créant de la valeur à long terme.",
+                "",
+            ],
+            vec!["le monde de manière responsable", "", ""],
+            vec!["et rentable.", "", ""],
+        ]
+        .into_iter()
+        .map(|row| row.into_iter().map(str::to_string).collect())
+        .collect();
+        let table = tables::Table::new(
+            vec![42.0, 216.0, 389.0],
+            (0..10).map(|row| 570.0 - row as f32 * 11.2).collect(),
+            cells,
+            (0..22).collect(),
+        );
+
+        assert!(!structured_table_is_useful(&table, "heuristic"));
+    }
+
+    #[test]
+    fn structured_api_rejects_sparse_infographic_prose_grid() {
+        let table = tables::Table::new(
+            vec![46.0, 251.0, 420.0],
+            (0..8).map(|row| 693.0 - row as f32 * 11.2).collect(),
+            vec![
+                vec!["", "36.4%", "#1"],
+                vec!["promoting open communication,", "", ""],
+                vec![
+                    "supporting diversity and inclusion",
+                    "women in the GEC",
+                    "employer brand in the",
+                ],
+                vec![
+                    "programs and continually developing",
+                    "",
+                    "transport sector",
+                ],
+                vec!["employee skills to ensure professionalism", "", ""],
+                vec!["and employability.", "", ""],
+                vec![
+                    "Find out more in section 1.2.2",
+                    "women in top 10% of ground staff",
+                    "",
+                ],
+                vec!["", "managerial positions", ""],
+            ]
+            .into_iter()
+            .map(|row| row.into_iter().map(str::to_string).collect())
+            .collect(),
+            (0..12).collect(),
+        );
+
+        assert!(!structured_table_is_useful(&table, "heuristic"));
+    }
+
+    #[test]
+    fn structured_api_rejects_two_column_split_heading_grid() {
+        let table = tables::Table::new(
+            vec![45.0, 304.0],
+            vec![214.5, 203.7],
+            vec![
+                vec![
+                    "Air France-KLM refreshes its low-cost",
+                    "Air France-KLM celebrates 20 years",
+                ],
+                vec!["arm Transavia", "Flying Blue loyalty program"],
+            ]
+            .into_iter()
+            .map(|row| row.into_iter().map(str::to_string).collect())
+            .collect(),
+            (0..4).collect(),
+        );
+
+        assert!(!structured_table_is_useful(&table, "heuristic"));
     }
 }
 
