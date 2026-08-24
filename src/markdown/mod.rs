@@ -872,7 +872,7 @@ pub(crate) fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
         // table even when every value is a lowercase sentence fragment.
         && non_empty < table.cells.len() * table.columns.len()
         && long_prose >= 4
-        && long_prose * 5 >= non_empty * 3
+        && long_prose * 2 >= non_empty
         // Row-spanning blanks are common in real headerless description
         // tables. Require long text in parallel on at least half of occupied
         // rows, unless a section heading was swallowed into the grid: that is
@@ -3711,6 +3711,37 @@ mod tests {
         assert!(!paragraphs[0].text.contains("Right column"));
         assert!(paragraphs[1].text.contains("Right column prose line 0"));
         assert!(!paragraphs[1].text.contains("Left column"));
+    }
+
+    #[test]
+    fn structured_paragraphs_detect_columns_inside_one_page_section() {
+        let mut items = vec![
+            paragraph_item_at("A full-width introduction", 42.0, 630.0),
+            paragraph_item_at("continues on its second line.", 42.0, 614.0),
+        ];
+        for (column, (x, lines)) in [(42.0, 9), (216.0, 6), (389.0, 4)].into_iter().enumerate() {
+            for line in 0..lines {
+                let mut item = paragraph_item_at(
+                    &format!("Column {column} prose line {line}"),
+                    x,
+                    571.0 - line as f32 * 11.2,
+                );
+                item.width = if column == 0 { 154.0 } else { 153.0 };
+                items.push(item);
+            }
+        }
+        items.push(paragraph_item_at("The next section", 42.0, 454.0));
+
+        let paragraphs = infer_structured_paragraphs(&items);
+
+        assert_eq!(paragraphs.len(), 5);
+        for column in 0..3 {
+            let paragraph = &paragraphs[column + 1];
+            assert!(paragraph.text.contains(&format!("Column {column} prose")));
+            assert!(!paragraph
+                .text
+                .contains(&format!("Column {} prose", (column + 1) % 3)));
+        }
     }
 
     #[test]
