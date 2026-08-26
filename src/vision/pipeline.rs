@@ -641,6 +641,7 @@ fn clone_native_page(page: &PageMarkdown) -> PageMarkdown {
     PageMarkdown {
         page: page.page,
         markdown: page.markdown.clone(),
+        blocks: page.blocks.clone(),
         needs_ocr: page.needs_ocr,
         ocr_reason: page.ocr_reason.clone(),
     }

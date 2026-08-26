@@ -210,7 +210,6 @@ pub(crate) fn infer_structured_paragraphs_excluding(
                             && item.y == line_item.y
                             && item.width == line_item.width
                             && item.height == line_item.height
-                            && item.source_locators == line_item.source_locators
                     })
                     .map(|(index, _)| index)
                     .expect("grouped text item must come from the page items");
@@ -1005,12 +1004,7 @@ impl TableDetectionOutput {
                 self.markdown_by_page
                     .entry(page)
                     .or_default()
-                    .push(PositionedMarkdown::new(
-                        table.rows.first().copied().unwrap_or(0.0),
-                        table.columns.first().copied().unwrap_or(0.0),
-                        crate::tables::table_to_markdown(table),
-                        chart_order,
-                    ));
+                    .push(positioned_table(table, chart_order));
             }
             #[cfg(feature = "ocr")]
             TableOutputMode::CompleteTables => {
@@ -1034,8 +1028,37 @@ impl TableDetectionOutput {
 #[derive(Default)]
 struct MarkdownConversionOutput {
     markdown: String,
+    blocks: Vec<crate::types::StructuredBlock>,
     #[cfg(feature = "ocr")]
     detected_tables: Vec<(u32, crate::tables::Table)>,
+}
+
+fn positioned_table(
+    table: &crate::tables::Table,
+    chart_order: Option<ChartProseOrder>,
+) -> PositionedMarkdown {
+    PositionedMarkdown::new(
+        table.rows.first().copied().unwrap_or(0.0),
+        table.columns.first().copied().unwrap_or(0.0),
+        crate::tables::table_to_markdown(table),
+        table
+            .cells
+            .iter()
+            .filter_map(|row| {
+                let text = row
+                    .iter()
+                    .map(|cell| cell.trim())
+                    .filter(|cell| !cell.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                (!text.is_empty()).then(|| crate::types::StructuredBlock {
+                    kind: "tableRow".to_string(),
+                    text,
+                })
+            })
+            .collect(),
+        chart_order,
+    )
 }
 
 /// Derive a side-by-side split from rect hint regions.
@@ -1577,22 +1600,25 @@ pub(crate) struct MarkdownDocumentContext<'a> {
 ///
 /// Line-based detection runs first (strongest structural evidence), then rect-based,
 /// then heuristic fallback on unclaimed items.
-pub(crate) fn to_markdown_from_items_with_rects_and_lines(
+pub(crate) fn layout_from_items_with_rects_and_lines(
     items: Vec<TextItem>,
     options: MarkdownOptions,
     rects: &[crate::types::PdfRect],
     pdf_lines: &[crate::types::PdfLine],
     context: MarkdownDocumentContext<'_>,
-) -> String {
-    convert_items_with_rects_lines_and_table_output(
+) -> convert::MarkdownLayoutResult {
+    let conversion = convert_items_with_rects_lines_and_table_output(
         items,
         options,
         rects,
         pdf_lines,
         context,
         TableOutputMode::Markdown,
-    )
-    .markdown
+    );
+    convert::MarkdownLayoutResult {
+        markdown: conversion.markdown,
+        blocks: conversion.blocks,
+    }
 }
 
 /// Run the ordinary Markdown table pipeline but return only structurally
@@ -2278,6 +2304,7 @@ fn convert_items_with_rects_lines_and_table_output(
                 img.y,
                 img.x,
                 img_md,
+                Vec::new(),
                 page_chart_prose_orders.get(&img.page).copied(),
             ));
     }
@@ -2518,7 +2545,7 @@ fn convert_items_with_rects_lines_and_table_output(
     // Convert to markdown, inserting tables and images at appropriate positions
     let mut band_split_page_set: HashSet<u32> = page_band_splits.keys().copied().collect();
     band_split_page_set.extend(page_chart_prose_splits.keys().copied());
-    let markdown = to_markdown_from_lines_with_tables_and_images(
+    let layout = to_markdown_from_lines_with_tables_and_images(
         lines,
         options,
         page_tables,
@@ -2528,10 +2555,21 @@ fn convert_items_with_rects_lines_and_table_output(
         effective_struct_roles,
     );
     MarkdownConversionOutput {
-        markdown,
+        markdown: layout.markdown,
+        blocks: layout.blocks,
         #[cfg(feature = "ocr")]
         detected_tables,
     }
+}
+
+pub(crate) fn to_markdown_from_items_with_rects_and_lines(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'_>,
+) -> String {
+    layout_from_items_with_rects_and_lines(items, options, rects, pdf_lines, context).markdown
 }
 
 #[cfg(test)]

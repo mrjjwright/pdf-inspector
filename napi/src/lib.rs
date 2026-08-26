@@ -135,6 +135,12 @@ pub struct StructuredParagraphJs {
 }
 
 #[napi(object)]
+pub struct StructuredBlockJs {
+    pub kind: String,
+    pub text: String,
+}
+
+#[napi(object)]
 pub struct StructuredPageJs {
     pub page: u32,
     pub page_box: Option<Vec<f64>>,
@@ -142,11 +148,13 @@ pub struct StructuredPageJs {
     pub needs_ocr: bool,
     pub ocr_reasons: Vec<String>,
     pub items: Vec<TextItem>,
+    pub raw_items: Vec<TextItem>,
     pub rects: Vec<PdfRectJs>,
     pub lines: Vec<PdfLineJs>,
     pub tagged_roles: Vec<TaggedRoleJs>,
     pub paragraphs: Vec<StructuredParagraphJs>,
     pub tables: Vec<StructuredTableJs>,
+    pub blocks: Vec<StructuredBlockJs>,
 }
 
 #[napi(object)]
@@ -390,6 +398,7 @@ pub fn extract_structured_pages(
                     needs_ocr: page.needs_ocr,
                     ocr_reasons: page.ocr_reasons,
                     items: page.items.into_iter().map(to_napi_text_item).collect(),
+                    raw_items: page.raw_items.into_iter().map(to_napi_text_item).collect(),
                     rects: page
                         .rects
                         .into_iter()
@@ -436,6 +445,14 @@ pub fn extract_structured_pages(
                             rows: table.rows.into_iter().map(f64::from).collect(),
                             cells: table.cells,
                             item_indices: table.item_indices,
+                        })
+                        .collect(),
+                    blocks: page
+                        .blocks
+                        .into_iter()
+                        .map(|block| StructuredBlockJs {
+                            kind: block.kind,
+                            text: block.text,
                         })
                         .collect(),
                 })

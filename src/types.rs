@@ -118,6 +118,14 @@ pub struct StructuredParagraph {
     pub item_indices: Vec<u32>,
 }
 
+/// One semantic block emitted by the canonical PDF layout pass.
+/// Markdown renders these blocks; content consumers use their plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredBlock {
+    pub kind: String,
+    pub text: String,
+}
+
 /// Stable, pre-Markdown evidence for one PDF page.
 #[derive(Debug, Clone)]
 pub struct StructuredPage {
@@ -128,7 +136,11 @@ pub struct StructuredPage {
     pub rotation: i32,
     pub needs_ocr: bool,
     pub ocr_reasons: Vec<String>,
+    /// Semantic text items after the same merge pass used by Markdown.
+    /// Paragraph and table item indices address this array.
     pub items: Vec<TextItem>,
+    /// Unmerged text-showing operands for native layout and provenance work.
+    pub raw_items: Vec<TextItem>,
     pub rects: Vec<PdfRect>,
     pub lines: Vec<PdfLine>,
     /// MCID and resolved tagged-PDF role for this page.
@@ -136,6 +148,8 @@ pub struct StructuredPage {
     /// Paragraphs inferred by the same line grouping and gap rule used for Markdown.
     pub paragraphs: Vec<StructuredParagraph>,
     pub tables: Vec<StructuredTable>,
+    /// Blocks in the exact order chosen by the Markdown layout engine.
+    pub blocks: Vec<StructuredBlock>,
 }
 
 /// Structured extraction result. Markdown is deliberately not the source of these fields.

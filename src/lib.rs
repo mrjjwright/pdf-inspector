@@ -59,8 +59,8 @@ pub use markdown::{
 };
 pub use process_mode::ProcessMode;
 pub use types::{
-    LayoutComplexity, PdfLine, PdfRect, StructuredPage, StructuredPagesResult,
-    StructuredParagraph, StructuredTable, TextItem,
+    LayoutComplexity, PdfLine, PdfRect, StructuredBlock, StructuredPage,
+    StructuredPagesResult, StructuredParagraph, StructuredTable, TextItem,
 };
 
 use lopdf::Document;
@@ -416,6 +416,8 @@ pub struct PageMarkdown {
     pub page: u32,
     /// Formatted markdown for this page.
     pub markdown: String,
+    /// Plain semantic blocks from the same layout pass that rendered `markdown`.
+    pub blocks: Vec<StructuredBlock>,
     /// `true` when text on this page is unreliable (GID-encoded fonts,
     /// encoding issues, garbage text, or empty extraction).
     pub needs_ocr: bool,
@@ -580,6 +582,7 @@ fn extract_pages_markdown_mem_impl(
             results.push(PageMarkdown {
                 page: page_0idx,
                 markdown: String::new(),
+                blocks: Vec::new(),
                 needs_ocr: true,
                 ocr_reason: None,
             });
@@ -652,10 +655,10 @@ fn extract_pages_markdown_mem_impl(
             ..markdown_options.clone()
         };
 
-        let md = if has_text_quality_issue {
-            String::new()
+        let layout = if has_text_quality_issue {
+            None
         } else {
-            markdown::to_markdown_from_items_with_rects_and_lines(
+            Some(markdown::layout_from_items_with_rects_and_lines(
                 page_items,
                 options,
                 &page_rects,
@@ -669,8 +672,12 @@ fn extract_pages_markdown_mem_impl(
                     prefiltered_page_number_mask: Some(&page_number_removal_mask),
                     precomputed_chart_regions: Some(&chart_regions),
                 },
-            )
+            ))
         };
+        let md = layout
+            .as_ref()
+            .map(|value| value.markdown.clone())
+            .unwrap_or_default();
 
         let has_decoding_issue = has_text_quality_issue
             || (!md.is_empty() && (is_cid_garbage(&md) || detect_encoding_issues(&md)));
@@ -710,6 +717,11 @@ fn extract_pages_markdown_mem_impl(
                 String::new()
             } else {
                 md
+            },
+            blocks: if needs_ocr {
+                Vec::new()
+            } else {
+                layout.map(|value| value.blocks).unwrap_or_default()
             },
             needs_ocr,
             ocr_reason,
@@ -876,6 +888,8 @@ mod ocr_header_footer_tests {
             ))));
         }
     }
+}
+
 /// Extract the native evidence used before Markdown rendering.
 ///
 /// This is intentionally a lower-level contract: callers receive positioned
@@ -890,6 +904,7 @@ pub fn extract_structured_pages_mem(
     let font_cmaps = FontCMaps::from_doc(&doc);
     let ((all_items, all_rects, all_lines), _, _) =
         extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
+    let raw_items = all_items.clone();
     let markdown_result = extract_pages_markdown_mem(buffer, pages)?;
     let page_ids = doc.get_pages();
     let struct_tree = structure_tree::StructTree::from_doc(&doc);
@@ -913,16 +928,23 @@ pub fn extract_structured_pages_mem(
                 needs_ocr: page_result.needs_ocr,
                 ocr_reasons: page_result.ocr_reason.into_iter().collect(),
                 items: Vec::new(),
+                raw_items: Vec::new(),
                 rects: Vec::new(),
                 lines: Vec::new(),
                 tagged_roles: Vec::new(),
                 paragraphs: Vec::new(),
                 tables: Vec::new(),
+                blocks: Vec::new(),
             });
             continue;
         }
 
         let items: Vec<TextItem> = all_items
+            .iter()
+            .filter(|item| item.page == page_1idx)
+            .cloned()
+            .collect();
+        let page_raw_items: Vec<TextItem> = raw_items
             .iter()
             .filter(|item| item.page == page_1idx)
             .cloned()
@@ -961,7 +983,7 @@ pub fn extract_structured_pages_mem(
         } else {
             ("heuristic", heuristic)
         };
-        let tables = detected
+        let tables: Vec<StructuredTable> = detected
             .into_iter()
             .filter(|table| table.kind == tables::TableKind::Data)
             .filter(|table| structured_table_is_useful(table, basis))
@@ -1009,11 +1031,13 @@ pub fn extract_structured_pages_mem(
             needs_ocr: page_result.needs_ocr,
             ocr_reasons: page_result.ocr_reason.into_iter().collect(),
             items,
+            raw_items: page_raw_items,
             rects,
             lines,
             tagged_roles,
             paragraphs,
             tables,
+            blocks: page_result.blocks,
         });
     }
 
@@ -1062,6 +1086,14 @@ fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
         .iter()
         .filter(|cell| cell.chars().any(|character| character.is_alphabetic()))
         .count();
+    let occupied_columns = (0..table.columns.len())
+        .filter(|column| {
+            table
+                .cells
+                .iter()
+                .any(|row| row.get(*column).is_some_and(|cell| !cell.trim().is_empty()))
+        })
+        .count();
 
     // Rectangles used for page decoration can enclose several independent
     // prose columns. The resulting sparse grid has paragraph-sized cells,
@@ -1070,6 +1102,10 @@ fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
         && fill_ratio <= 0.55
         && average_length > 55.0
         && maximum_length >= 200;
+    // A grid with only one occupied column has no cell relationship to
+    // preserve. Treating it as a table suppresses the paragraph layout and
+    // turns one prose flow into a giant cell.
+    let single_occupied_column = table.columns.len() >= 2 && occupied_columns <= 1;
     let decorative_rect_grid = basis == "rect"
         && table.columns.len() >= 5
         && table.rows.len() >= 5
@@ -1104,7 +1140,8 @@ fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
         && average_length >= 20.0
         && numeric_cells <= 2
         && alphabetic_cells * 4 >= filled.len() * 3;
-    !(sparse_long_prose
+    !(single_occupied_column
+        || sparse_long_prose
         || decorative_rect_grid
         || sparse_rect_layout
         || small_rect_text_layout
@@ -1152,6 +1189,25 @@ mod structured_table_tests {
         );
 
         assert!(structured_table_is_useful(&table, "tagged"));
+    }
+
+    #[test]
+    fn structured_api_rejects_tagged_grid_with_one_occupied_column() {
+        let table = tables::Table::new(
+            vec![40.0, 300.0],
+            vec![700.0, 680.0, 660.0],
+            vec![
+                vec!["First paragraph", ""],
+                vec!["Second paragraph", ""],
+                vec!["Third paragraph", ""],
+            ]
+            .into_iter()
+            .map(|row| row.into_iter().map(str::to_string).collect())
+            .collect(),
+            (0..3).collect(),
+        );
+
+        assert!(!structured_table_is_useful(&table, "tagged"));
     }
 
     #[test]

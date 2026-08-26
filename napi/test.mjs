@@ -133,6 +133,13 @@ const structured = extractStructuredPages(tableFixture);
 assert.ok(structured.pages.length > 0);
 assert.ok(structured.pages[0].pageBox.length === 4);
 assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].rawItems.length >= structured.pages[0].items.length);
+assert.ok(structured.pages[0].blocks.length > 0);
+const canonicalSemanticItems = extractTextWithPositions(tableFixture);
+assert.deepEqual(
+  structured.pages.flatMap(page => page.items.map(item => item.text)),
+  canonicalSemanticItems.map(item => item.text),
+);
 assert.ok(structured.pages[0].paragraphs.length > 0);
 assert.ok(structured.pages[0].paragraphs[0].itemIndices.length > 0);
 assert.ok(structured.pages[0].tables.length > 0);
