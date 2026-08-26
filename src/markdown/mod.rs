@@ -680,6 +680,19 @@ fn is_running_furniture_table(
     total > 0 && (furniture as f32) >= (total as f32) * 0.8
 }
 
+fn page_has_explicit_toc_role(
+    roles: Option<&HashMap<i64, crate::structure_tree::StructRole>>,
+) -> bool {
+    roles.is_some_and(|roles| {
+        roles.values().any(|role| {
+            matches!(
+                role,
+                crate::structure_tree::StructRole::TOC | crate::structure_tree::StructRole::TOCI
+            )
+        })
+    })
+}
+
 /// Reject a heuristic table only when its cells are overwhelmingly parallel
 /// prose fragments. This is deliberately narrower than disabling body-font
 /// detection for the whole page: numeric, compact, headed, and otherwise
@@ -1778,6 +1791,8 @@ fn convert_items_with_rects_lines_and_table_output(
         let group = page_groups.get(&page).unwrap();
         let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
+        let explicit_toc_page =
+            page_has_explicit_toc_role(struct_roles.and_then(|roles| roles.get(&page)));
 
         // Chart-bar regions: bar charts drawn as filled rects read as cell
         // rects or aligned text and get gridded into phantom tables. Their
@@ -1921,6 +1936,12 @@ fn convert_items_with_rects_lines_and_table_output(
 
         for (band_items, band_index_map, band_rects, band_lines) in &band_specs {
             if band_items.is_empty() {
+                continue;
+            }
+            // An explicit PDF TOC/TOCI structure is stronger evidence than a
+            // visual grid hypothesis. Keep the page in document flow so each
+            // contents entry remains an independent line and block.
+            if explicit_toc_page {
                 continue;
             }
 
@@ -2159,7 +2180,7 @@ fn convert_items_with_rects_lines_and_table_output(
         // 5. Thin-rect border synthesis: last resort for PDFs that draw table
         //    borders as thin filled rectangles (common in spreadsheet exports).
         //    Only runs when ALL other methods found nothing on this page.
-        if !table_output.has_detected_tables_on_page(page) {
+        if !explicit_toc_page && !table_output.has_detected_tables_on_page(page) {
             let page_rects: Vec<&crate::types::PdfRect> =
                 rects.iter().filter(|r| r.page == page).collect();
             let mut synth_lines: Vec<crate::types::PdfLine> = Vec::new();
@@ -2219,7 +2240,11 @@ fn convert_items_with_rects_lines_and_table_output(
         // any band, retry heuristic detection with all items as a single band.
         // This catches borderless tables whose text-column alignment was
         // misclassified as page-layout columns.
-        if was_split && !table_output.has_tables_on_page(page) && !merged_band.0.is_empty() {
+        if !explicit_toc_page
+            && was_split
+            && !table_output.has_tables_on_page(page)
+            && !merged_band.0.is_empty()
+        {
             let (ref band_items, ref band_index_map, _, _) = merged_band;
             log::debug!(
                 "page {}: merged-band retry ({} items, was_split={})",
@@ -3486,6 +3511,19 @@ mod tests {
         assert!(!is_parallel_prose_table(
             &sparse_rowspanning_description_table
         ));
+    }
+
+    #[test]
+    fn explicit_contents_structure_selects_document_flow() {
+        let contents = HashMap::from([
+            (3, crate::structure_tree::StructRole::TOCI),
+            (6, crate::structure_tree::StructRole::Reference),
+        ]);
+        let prose = HashMap::from([(3, crate::structure_tree::StructRole::P)]);
+
+        assert!(page_has_explicit_toc_role(Some(&contents)));
+        assert!(!page_has_explicit_toc_role(Some(&prose)));
+        assert!(!page_has_explicit_toc_role(None));
     }
 
     /// 4-row × 2-col ruled grid from x=100..300 (rows every 20pt from y=600).

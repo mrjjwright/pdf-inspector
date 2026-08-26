@@ -550,6 +550,19 @@ fn extract_pages_markdown_mem_impl(
         &chart_regions,
     );
 
+    // Every Markdown surface uses the same structural and drawing evidence.
+    // Per-page extraction partitions the document evidence; it does not run a
+    // reduced layout mode.
+    let page_ids = doc.get_pages();
+    let (struct_roles, struct_tables) = structure_tree::StructTree::from_doc(&doc)
+        .map(|tree| {
+            (
+                tree.mcid_to_roles(&page_ids),
+                tree.extract_tables(&page_ids),
+            )
+        })
+        .unwrap_or_default();
+
     // Compute font stats from full document (cross-page consistency).
     let font_stats = markdown::analysis::calculate_font_stats_from_items(&filtered_items);
     let repeated_header_footer_items = if strip_repeated_headers_footers {
@@ -605,6 +618,11 @@ fn extract_pages_markdown_mem_impl(
         let page_rects: Vec<PdfRect> = all_rects
             .iter()
             .filter(|r| r.page == page_1idx)
+            .cloned()
+            .collect();
+        let page_lines: Vec<PdfLine> = all_lines
+            .iter()
+            .filter(|line| line.page == page_1idx)
             .cloned()
             .collect();
 
@@ -665,8 +683,8 @@ fn extract_pages_markdown_mem_impl(
                 &page_lines,
                 markdown::MarkdownDocumentContext {
                     page_thresholds: &page_thresholds,
-                    struct_roles: None,
-                    struct_tables: &[],
+                    struct_roles: Some(&struct_roles),
+                    struct_tables: &struct_tables,
                     page_count,
                     prefiltered_page_number_pages: Some(&removed_page_number_pages),
                     prefiltered_page_number_mask: Some(&page_number_removal_mask),
