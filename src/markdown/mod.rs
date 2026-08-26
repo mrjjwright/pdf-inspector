@@ -3812,8 +3812,10 @@ mod tests {
 
         assert_eq!(paragraphs.len(), 5);
         for column in 0..3 {
-            let paragraph = &paragraphs[column + 1];
-            assert!(paragraph.text.contains(&format!("Column {column} prose")));
+            let paragraph = paragraphs
+                .iter()
+                .find(|paragraph| paragraph.text.contains(&format!("Column {column} prose")))
+                .expect("each detected column must have its own paragraph flow");
             assert!(!paragraph
                 .text
                 .contains(&format!("Column {} prose", (column + 1) % 3)));

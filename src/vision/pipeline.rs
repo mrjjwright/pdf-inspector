@@ -1181,6 +1181,7 @@ mod tests {
             .map(|page| PageMarkdown {
                 page,
                 markdown: String::new(),
+                blocks: Vec::new(),
                 needs_ocr: true,
                 ocr_reason: Some(crate::OCR_REASON_SCANNED.to_string()),
             })

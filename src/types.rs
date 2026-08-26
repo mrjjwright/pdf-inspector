@@ -159,7 +159,7 @@ pub struct StructuredPagesResult {
 }
 
 /// A text item with position information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TextItem {
     /// The text content
     pub text: String,

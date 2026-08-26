@@ -1066,6 +1066,7 @@ mod tests {
         PageMarkdown {
             page,
             markdown: markdown.to_string(),
+            blocks: Vec::new(),
             needs_ocr,
             ocr_reason: needs_ocr.then(|| "scanned".to_string()),
         }
