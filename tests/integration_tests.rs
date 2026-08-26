@@ -288,7 +288,7 @@ fn test_structured_contract_declares_schema_capabilities_and_annotation_identity
         "<< /Type /Annot /Subtype /Link /Rect [70 710 130 730] /Contents (Open site) /A << /S /URI /URI (https://example.com) >> >>",
     ]);
     let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    assert_eq!(result.schema_version, "pdf-inspector.structured.v4");
+    assert_eq!(result.schema_version, "pdf-inspector.structured.v6");
     assert!(result
         .capabilities
         .iter()
