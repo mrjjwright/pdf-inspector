@@ -1,6 +1,6 @@
 //! Hyperlink and AcroForm field extraction.
 
-use crate::types::{ItemType, PdfAnnotation, PdfFormField, TextItem};
+use crate::types::{ItemType, TextItem};
 use lopdf::{Document, Object, ObjectId};
 use std::collections::{HashMap, HashSet};
 
@@ -48,35 +48,7 @@ impl FieldWalkBudget {
 }
 
 pub fn extract_page_links(doc: &Document, page_id: ObjectId, page_num: u32) -> Vec<TextItem> {
-    extract_page_annotations(doc, page_id)
-        .into_iter()
-        .filter_map(|annotation| {
-            let url = annotation.uri?;
-            Some(TextItem {
-                text: url.clone(),
-                x: annotation.x,
-                y: annotation.y,
-                width: annotation.width,
-                height: annotation.height,
-                font: String::new(),
-                font_resource: String::new(),
-                font_size: 0.0,
-                page: page_num,
-                is_bold: false,
-                is_italic: false,
-                is_underline: false,
-                is_strikeout: false,
-                item_type: ItemType::Link(url),
-                mcid: None,
-                source_locators: Vec::new(),
-                color: None,
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn extract_page_annotations(doc: &Document, page_id: ObjectId) -> Vec<PdfAnnotation> {
-    let mut result = Vec::new();
+    let mut links = Vec::new();
 
     // Try to get the page dictionary
     if let Ok(page_dict) = doc.get_dictionary(page_id) {
@@ -95,7 +67,6 @@ pub(crate) fn extract_page_annotations(doc: &Document, page_id: ObjectId) -> Vec
 
         if let Some(annots) = annots {
             for annot_ref in annots {
-                let object = annot_ref.as_reference().ok();
                 // Get annotation dictionary
                 let annot_dict = if let Ok(obj_ref) = annot_ref.as_reference() {
                     doc.get_dictionary(obj_ref).ok()
@@ -104,12 +75,14 @@ pub(crate) fn extract_page_annotations(doc: &Document, page_id: ObjectId) -> Vec
                 };
 
                 if let Some(annot_dict) = annot_dict {
-                    let subtype = annot_dict
-                        .get(b"Subtype")
-                        .ok()
-                        .and_then(|value| value.as_name().ok())
-                        .map(|name| String::from_utf8_lossy(name).into_owned())
-                        .unwrap_or_default();
+                    // Check if this is a Link annotation
+                    if let Ok(subtype) = annot_dict.get(b"Subtype") {
+                        if let Ok(subtype_name) = subtype.as_name() {
+                            if subtype_name != b"Link" {
+                                continue;
+                            }
+                        }
+                    }
 
                     // Get the Rect (position)
                     let rect = if let Ok(rect_obj) = annot_dict.get(b"Rect") {
@@ -133,21 +106,23 @@ pub(crate) fn extract_page_annotations(doc: &Document, page_id: ObjectId) -> Vec
                     // Get the action (A dictionary) or Dest
                     let uri = extract_link_uri(doc, annot_dict);
 
-                    if let Some((x, y, width, height)) = rect {
-                        let contents = annot_dict
-                            .get(b"Contents")
-                            .ok()
-                            .and_then(|value| value.as_str().ok())
-                            .map(|value| String::from_utf8_lossy(value).into_owned());
-                        result.push(PdfAnnotation {
-                            object: object.map(Into::into),
-                            subtype,
+                    if let (Some((x, y, width, height)), Some(url)) = (rect, uri) {
+                        links.push(TextItem {
+                            text: url.clone(),
                             x,
                             y,
                             width,
                             height,
-                            contents,
-                            uri,
+                            font: String::new(),
+                            font_tag: String::new(),
+                            font_size: 0.0,
+                            page: page_num,
+                            is_bold: false,
+                            is_italic: false,
+                            is_underline: false,
+                            is_strikeout: false,
+                            item_type: ItemType::Link(url),
+                            mcid: None,
                         });
                     }
                 }
@@ -155,7 +130,7 @@ pub(crate) fn extract_page_annotations(doc: &Document, page_id: ObjectId) -> Vec
         }
     }
 
-    result
+    links
 }
 
 /// Extract URI from a link annotation
@@ -190,34 +165,26 @@ pub(crate) fn extract_form_fields(
     doc: &Document,
     page_map: &HashMap<ObjectId, u32>,
 ) -> Vec<TextItem> {
-    extract_form_fields_with_evidence(doc, page_map).0
-}
-
-pub(crate) fn extract_form_fields_with_evidence(
-    doc: &Document,
-    page_map: &HashMap<ObjectId, u32>,
-) -> (Vec<TextItem>, Vec<PdfFormField>) {
     let mut items = Vec::new();
-    let mut evidence = Vec::new();
 
     // Navigate: trailer -> /Root -> /AcroForm -> /Fields
     let root = match doc.trailer.get(b"Root") {
         Ok(root_ref) => match root_ref.as_reference() {
             Ok(r) => match doc.get_dictionary(r) {
                 Ok(d) => d,
-                Err(_) => return (items, evidence),
+                Err(_) => return items,
             },
-            Err(_) => return (items, evidence),
+            Err(_) => return items,
         },
-        Err(_) => return (items, evidence),
+        Err(_) => return items,
     };
 
     let acroform = match root.get(b"AcroForm") {
         Ok(obj) => match resolve_dict(doc, obj) {
             Some(d) => d,
-            None => return (items, evidence),
+            None => return items,
         },
-        Err(_) => return (items, evidence),
+        Err(_) => return items,
     };
 
     // Borrow the array rather than cloning it: a crafted `/Fields` can be huge,
@@ -225,13 +192,13 @@ pub(crate) fn extract_form_fields_with_evidence(
     // below can stop the work.
     let fields = match acroform.get(b"Fields") {
         Ok(obj) => match resolve_array(doc, obj) {
-            Some(arr) => arr.clone(),
-            None => return (items, evidence),
+            Some(arr) => arr,
+            None => return items,
         },
-        Err(_) => return (items, evidence),
+        Err(_) => return items,
     };
     if fields.is_empty() {
-        return (items, evidence);
+        return items;
     }
     let annotation_pages = annotation_page_map(doc, page_map);
 
@@ -257,12 +224,13 @@ pub(crate) fn extract_form_fields_with_evidence(
                 page_map,
                 &annotation_pages,
                 &mut items,
-                &mut evidence,
+                &mut budget,
+                0,
             );
         }
     }
 
-    (items, evidence)
+    items
 }
 
 /// Map widget annotation objects back to the page whose `/Annots` array owns
@@ -301,7 +269,8 @@ pub(crate) fn walk_form_fields(
     page_map: &HashMap<ObjectId, u32>,
     annotation_pages: &HashMap<ObjectId, u32>,
     items: &mut Vec<TextItem>,
-    evidence: &mut Vec<PdfFormField>,
+    budget: &mut FieldWalkBudget,
+    depth: usize,
 ) {
     // Guard against `/Kids` cycles and pathologically large field trees.
     // Exceeding the depth cap means the chain is too deep to be a legitimate
@@ -368,7 +337,8 @@ pub(crate) fn walk_form_fields(
                         page_map,
                         annotation_pages,
                         items,
-                        evidence,
+                        budget,
+                        depth + 1,
                     );
                 }
             }
@@ -466,22 +436,10 @@ pub(crate) fn walk_form_fields(
         .unwrap_or(1);
 
     let text = if full_name.is_empty() {
-        value_str.clone()
+        value_str
     } else {
         format!("{}: {}", full_name, value_str)
     };
-
-    evidence.push(PdfFormField {
-        field_object: field_id.into(),
-        name: full_name.clone(),
-        field_type: String::from_utf8_lossy(ft).into_owned(),
-        value: value_str.clone(),
-        page: page_num,
-        x,
-        y,
-        width,
-        height,
-    });
 
     items.push(TextItem {
         text,
@@ -490,7 +448,7 @@ pub(crate) fn walk_form_fields(
         width,
         height,
         font: String::new(),
-        font_resource: String::new(),
+        font_tag: String::new(),
         font_size: 0.0,
         page: page_num,
         is_bold: false,
@@ -498,9 +456,7 @@ pub(crate) fn walk_form_fields(
         is_underline: false,
         is_strikeout: false,
         item_type: ItemType::FormField,
-        source_locators: Vec::new(),
         mcid: None,
-        color: None,
     });
 }
 
@@ -541,14 +497,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].page, 2);
         assert_eq!(items[0].text, "customer: Alice");
-
-        let (_, evidence) = extract_form_fields_with_evidence(&doc, &page_map);
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0].field_object.object, widget_id.0);
-        assert_eq!(evidence[0].name, "customer");
-        assert_eq!(evidence[0].field_type, "Tx");
-        assert_eq!(evidence[0].value, "Alice");
-        assert_eq!(evidence[0].page, 2);
     }
 
     #[test]

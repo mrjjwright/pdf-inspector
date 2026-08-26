@@ -124,7 +124,7 @@ fn merge_adjacent_items_preserving(
                 width: end_x - first_item.x,
                 height: first_item.height,
                 font: first_item.font.clone(),
-                font_resource: first_item.font_resource.clone(),
+                font_tag: first_item.font_tag.clone(),
                 font_size: first_item.font_size,
                 page: first_item.page,
                 is_bold: first_item.is_bold,
@@ -133,11 +133,6 @@ fn merge_adjacent_items_preserving(
                 is_strikeout: first_item.is_strikeout,
                 item_type: first_item.item_type.clone(),
                 mcid: first_item.mcid,
-                color: first_item.color,
-                source_locators: indices
-                    .iter()
-                    .flat_map(|&index| items[index].source_locators.iter().cloned())
-                    .collect(),
             });
             index_map.push(indices);
 
@@ -2236,7 +2231,7 @@ mod tests {
             width,
             height: font_size,
             font: "TestFont".to_string(),
-            font_resource: "TestFont".to_string(),
+            font_tag: String::new(),
             font_size,
             page: 1,
             is_bold: false,
@@ -2245,7 +2240,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -2380,7 +2374,7 @@ mod tests {
             width: 90.0,
             height: 12.0,
             font: "F1".to_string(),
-            font_resource: "F1".to_string(),
+            font_tag: String::new(),
             font_size: 12.0,
             page: 1,
             is_bold: false,
@@ -2389,7 +2383,6 @@ mod tests {
             is_strikeout: strikeout,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 

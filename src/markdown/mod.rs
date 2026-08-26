@@ -127,129 +127,6 @@ pub(crate) fn merge_chart_regions(
 
 pub(crate) type PageChartRegions = HashMap<u32, Vec<(f32, f32, f32, f32)>>;
 
-#[cfg(test)]
-pub(crate) fn infer_structured_paragraphs(
-    items: &[TextItem],
-) -> Vec<crate::types::StructuredParagraph> {
-    infer_structured_paragraphs_excluding(items, &std::collections::HashSet::new())
-}
-
-pub(crate) fn infer_structured_paragraphs_excluding(
-    items: &[TextItem],
-    excluded_indices: &std::collections::HashSet<u32>,
-) -> Vec<crate::types::StructuredParagraph> {
-    use crate::extractor::group_into_paragraph_flows_preserving_all_text;
-    use analysis::{compute_paragraph_threshold, is_paragraph_break};
-
-    if items.is_empty() {
-        return Vec::new();
-    }
-
-    let paragraph_items: Vec<TextItem> = items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| {
-            !excluded_indices.contains(&(*index as u32)) && !is_image_placeholder(&item.text)
-        })
-        .map(|(_, item)| item)
-        .cloned()
-        .collect();
-    let flows = group_into_paragraph_flows_preserving_all_text(paragraph_items);
-    let lines: Vec<crate::types::TextLine> = flows.iter().flatten().cloned().collect();
-    let base_size = analysis::calculate_font_stats(&lines).most_common_size;
-    let threshold = compute_paragraph_threshold(&lines, base_size);
-    let mut paragraphs: Vec<crate::types::StructuredParagraph> = Vec::new();
-    let mut used = vec![false; items.len()];
-
-    for flow in flows {
-        let mut previous_y = f32::MAX;
-        for line in flow {
-            let is_bullet_line = line
-                .items
-                .iter()
-                .any(|item| matches!(item.text.trim(), "•" | "●" | "▪"));
-            let is_toc_line = line.items.iter().any(|item| {
-                let trimmed = item.text.trim();
-                trimmed.len() >= 4
-                    && trimmed
-                        .chars()
-                        .filter(|&character| character == '.')
-                        .count()
-                        >= 4
-            });
-            if is_paragraph_break(previous_y, line.y, threshold)
-                || previous_y == f32::MAX
-                || is_bullet_line
-                || is_toc_line
-            {
-                paragraphs.push(crate::types::StructuredParagraph {
-                    text: String::new(),
-                    x: f32::MAX,
-                    y: f32::MAX,
-                    width: 0.0,
-                    height: 0.0,
-                    item_indices: Vec::new(),
-                });
-            }
-            previous_y = line.y;
-            let paragraph = paragraphs.last_mut().expect("paragraph was created");
-            let line_text = line.text();
-            if !paragraph.text.is_empty() && !line_text.is_empty() {
-                paragraph.text.push(' ');
-            }
-            paragraph.text.push_str(line_text.trim());
-
-            for line_item in &line.items {
-                let index = items
-                    .iter()
-                    .enumerate()
-                    .find(|(index, item)| {
-                        !used[*index]
-                            && item.text == line_item.text
-                            && item.x == line_item.x
-                            && item.y == line_item.y
-                            && item.width == line_item.width
-                            && item.height == line_item.height
-                            && item.source_locators == line_item.source_locators
-                    })
-                    .map(|(index, _)| index)
-                    .expect("grouped text item must come from the page items");
-                used[index] = true;
-                paragraph.item_indices.push(index as u32);
-            }
-        }
-    }
-
-    for paragraph in &mut paragraphs {
-        let selected: Vec<&TextItem> = paragraph
-            .item_indices
-            .iter()
-            .map(|&index| &items[index as usize])
-            .collect();
-        let left = selected.iter().map(|item| item.x).fold(f32::MAX, f32::min);
-        let bottom = selected.iter().map(|item| item.y).fold(f32::MAX, f32::min);
-        let right = selected
-            .iter()
-            .map(|item| item.x + item.width)
-            .fold(f32::MIN, f32::max);
-        let top = selected
-            .iter()
-            .map(|item| item.y + item.height)
-            .fold(f32::MIN, f32::max);
-        paragraph.x = left;
-        paragraph.y = bottom;
-        paragraph.width = right - left;
-        paragraph.height = top - bottom;
-    }
-
-    paragraphs
-}
-
-fn is_image_placeholder(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.starts_with("[Image: ") && trimmed.ends_with(']')
-}
-
 /// Compute the chart masks used by both layout analysis and Markdown output.
 ///
 /// Keeping the rect-backed and dense-line heuristics behind one entry point
@@ -577,24 +454,115 @@ fn merged_retry_skips_body_font(detected_columns: bool, has_chart_regions: bool)
     detected_columns && !has_chart_regions
 }
 
-fn page_has_explicit_toc_role(
-    roles: Option<&HashMap<i64, crate::structure_tree::StructRole>>,
+/// Identity of a piece of page furniture: the same trimmed text drawn at the
+/// same position (quantized to 0.5pt) — page numbers excluded by construction
+/// because their text differs per page.
+type FurnitureKey = (String, i32, i32);
+
+fn furniture_key(item: &TextItem) -> FurnitureKey {
+    (
+        item.text.trim().to_string(),
+        (item.x * 2.0).round() as i32,
+        (item.y * 2.0).round() as i32,
+    )
+}
+
+/// Minimum distinct pages an identical (text, position) must appear on before
+/// it counts as a running header/footer rather than coincidence.
+const RUNNING_FURNITURE_MIN_PAGES: usize = 3;
+
+/// Fraction of each page's vertical content extent, at the top and at the
+/// bottom, where running furniture may live. Repetition alone is not enough:
+/// a form template repeated per record carries identical labels at identical
+/// mid-page coordinates on every page, and those are real table cells. What
+/// makes a header/footer is repetition *at the page edge*.
+const RUNNING_FURNITURE_BAND: f32 = 0.2;
+
+/// Collect the keys of items that repeat verbatim at the same position on at
+/// least [`RUNNING_FURNITURE_MIN_PAGES`] distinct pages, restricted to the
+/// top/bottom [`RUNNING_FURNITURE_BAND`] of each page's content extent —
+/// running headers and footers. Single- and two-page documents produce an
+/// empty set.
+fn running_furniture_keys(items: &[TextItem]) -> HashSet<FurnitureKey> {
+    // Vertical content extent per page, so the edge bands adapt to the
+    // document's real margins instead of assuming a media box.
+    let mut page_extent: HashMap<u32, (f32, f32)> = HashMap::new();
+    for item in items {
+        if item.text.trim().is_empty() {
+            continue;
+        }
+        let entry = page_extent.entry(item.page).or_insert((item.y, item.y));
+        entry.0 = entry.0.min(item.y);
+        entry.1 = entry.1.max(item.y);
+    }
+
+    let mut pages_by_key: HashMap<FurnitureKey, HashSet<u32>> = HashMap::new();
+    for item in items {
+        if item.text.trim().is_empty() {
+            continue;
+        }
+        let Some(&(min_y, max_y)) = page_extent.get(&item.page) else {
+            continue;
+        };
+        // A page whose text has no vertical span gives no evidence of where
+        // its edges are — without this guard, a zero band would classify its
+        // every item as edge furniture.
+        let extent = max_y - min_y;
+        if extent <= 0.0 {
+            continue;
+        }
+        let band = extent * RUNNING_FURNITURE_BAND;
+        if item.y > min_y + band && item.y < max_y - band {
+            continue; // mid-page: never furniture, however often it repeats
+        }
+        pages_by_key
+            .entry(furniture_key(item))
+            .or_default()
+            .insert(item.page);
+    }
+    pages_by_key
+        .into_iter()
+        .filter(|(_, pages)| pages.len() >= RUNNING_FURNITURE_MIN_PAGES)
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Reject a heuristic table whose items are almost entirely running
+/// headers/footers. A wrapped document title repeated at the bottom of every
+/// page aligns well enough to read as a grid, but it is page furniture, not
+/// data — vetoing the table lets the text flow as prose instead. Real tables
+/// carry per-page content, so even a repeated *header row* stays under the
+/// threshold once its body rows differ.
+fn is_running_furniture_table(
+    detection_items: &[TextItem],
+    table: &crate::tables::Table,
+    running: &HashSet<FurnitureKey>,
 ) -> bool {
-    roles.is_some_and(|roles| {
-        roles.values().any(|role| {
-            matches!(
-                role,
-                crate::structure_tree::StructRole::TOC | crate::structure_tree::StructRole::TOCI
-            )
-        })
-    })
+    if running.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut furniture = 0usize;
+    for &idx in &table.item_indices {
+        let Some(item) = detection_items.get(idx) else {
+            continue;
+        };
+        if item.text.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if running.contains(&furniture_key(item)) {
+            furniture += 1;
+        }
+    }
+    total > 0 && (furniture as f32) >= (total as f32) * 0.8
 }
 
 /// Reject a heuristic table only when its cells are overwhelmingly parallel
 /// prose fragments. This is deliberately narrower than disabling body-font
 /// detection for the whole page: numeric, compact, headed, and otherwise
 /// table-shaped candidates remain eligible on chart pages.
-pub(crate) fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
+fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
     if table.kind != crate::tables::TableKind::Data
         || !(2..=6).contains(&table.columns.len())
         || table.rows.len() < 3
@@ -781,7 +749,7 @@ pub(crate) fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
         // table even when every value is a lowercase sentence fragment.
         && non_empty < table.cells.len() * table.columns.len()
         && long_prose >= 4
-        && long_prose * 2 >= non_empty
+        && long_prose * 5 >= non_empty * 3
         // Row-spanning blanks are common in real headerless description
         // tables. Require long text in parallel on at least half of occupied
         // rows, unless a section heading was swallowed into the grid: that is
@@ -873,32 +841,78 @@ pub(crate) fn is_parallel_prose_table(table: &crate::tables::Table) -> bool {
     is_parallel
 }
 
-fn positioned_table(
-    table: &crate::tables::Table,
-    chart_order: Option<ChartProseOrder>,
-) -> PositionedMarkdown {
-    PositionedMarkdown::new(
-        table.rows.first().copied().unwrap_or(0.0),
-        table.columns.first().copied().unwrap_or(0.0),
-        crate::tables::table_to_markdown(table),
-        table
-            .cells
-            .iter()
-            .filter_map(|row| {
-                let text = row
-                    .iter()
-                    .map(|cell| cell.trim())
-                    .filter(|cell| !cell.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                (!text.is_empty()).then(|| crate::types::StructuredBlock {
-                    kind: "tableRow".to_string(),
-                    text,
-                })
-            })
-            .collect(),
-        chart_order,
-    )
+#[derive(Clone, Copy)]
+enum TableOutputMode {
+    Markdown,
+    #[cfg(feature = "ocr")]
+    CompleteTables,
+}
+
+struct TableDetectionOutput {
+    mode: TableOutputMode,
+    pages_with_detected_tables: HashSet<u32>,
+    pages_with_tables: HashSet<u32>,
+    markdown_by_page: HashMap<u32, Vec<PositionedMarkdown>>,
+    #[cfg(feature = "ocr")]
+    complete_tables: Vec<(u32, crate::tables::Table)>,
+}
+
+impl TableDetectionOutput {
+    fn new(mode: TableOutputMode) -> Self {
+        Self {
+            mode,
+            pages_with_detected_tables: HashSet::new(),
+            pages_with_tables: HashSet::new(),
+            markdown_by_page: HashMap::new(),
+            #[cfg(feature = "ocr")]
+            complete_tables: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        page: u32,
+        table: &crate::tables::Table,
+        chart_order: Option<ChartProseOrder>,
+    ) {
+        self.pages_with_detected_tables.insert(page);
+        match self.mode {
+            TableOutputMode::Markdown => {
+                self.pages_with_tables.insert(page);
+                self.markdown_by_page
+                    .entry(page)
+                    .or_default()
+                    .push(PositionedMarkdown::new(
+                        table.rows.first().copied().unwrap_or(0.0),
+                        table.columns.first().copied().unwrap_or(0.0),
+                        crate::tables::table_to_markdown(table),
+                        chart_order,
+                    ));
+            }
+            #[cfg(feature = "ocr")]
+            TableOutputMode::CompleteTables => {
+                if crate::tables::is_complete_data_table(table) {
+                    self.pages_with_tables.insert(page);
+                    self.complete_tables.push((page, table.clone()));
+                }
+            }
+        }
+    }
+
+    fn has_tables_on_page(&self, page: u32) -> bool {
+        self.pages_with_tables.contains(&page)
+    }
+
+    fn has_detected_tables_on_page(&self, page: u32) -> bool {
+        self.pages_with_detected_tables.contains(&page)
+    }
+}
+
+#[derive(Default)]
+struct MarkdownConversionOutput {
+    markdown: String,
+    #[cfg(feature = "ocr")]
+    detected_tables: Vec<(u32, crate::tables::Table)>,
 }
 
 /// Derive a side-by-side split from rect hint regions.
@@ -1440,13 +1454,71 @@ pub(crate) struct MarkdownDocumentContext<'a> {
 ///
 /// Line-based detection runs first (strongest structural evidence), then rect-based,
 /// then heuristic fallback on unclaimed items.
-pub(crate) fn layout_from_items_with_rects_and_lines(
+pub(crate) fn to_markdown_from_items_with_rects_and_lines(
     items: Vec<TextItem>,
     options: MarkdownOptions,
     rects: &[crate::types::PdfRect],
     pdf_lines: &[crate::types::PdfLine],
     context: MarkdownDocumentContext<'_>,
-) -> convert::MarkdownLayoutResult {
+) -> String {
+    convert_items_with_rects_lines_and_table_output(
+        items,
+        options,
+        rects,
+        pdf_lines,
+        context,
+        TableOutputMode::Markdown,
+    )
+    .markdown
+}
+
+/// Run the ordinary Markdown table pipeline but return only structurally
+/// complete data tables. Supplemental OCR uses this to keep detector behavior
+/// identical without parsing the serialized Markdown back into tables.
+#[cfg(feature = "ocr")]
+pub(crate) fn complete_table_markdown_from_items(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    document_page_count: u32,
+) -> String {
+    let conversion = convert_items_with_rects_lines_and_table_output(
+        items,
+        options,
+        &[],
+        &[],
+        MarkdownDocumentContext {
+            page_thresholds: &HashMap::new(),
+            struct_roles: None,
+            struct_tables: &[],
+            page_count: document_page_count,
+            prefiltered_page_number_pages: None,
+            prefiltered_page_number_mask: None,
+            precomputed_chart_regions: None,
+        },
+        TableOutputMode::CompleteTables,
+    );
+    let mut output = String::new();
+    for (_, table) in conversion.detected_tables {
+        let markdown = crate::tables::table_to_markdown(&table);
+        if markdown.is_empty() {
+            continue;
+        }
+        if !output.is_empty() && !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+        output.push_str(&markdown);
+    }
+    output
+}
+
+fn convert_items_with_rects_lines_and_table_output(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'_>,
+    table_output_mode: TableOutputMode,
+) -> MarkdownConversionOutput {
     use crate::tables::{
         content_width, detect_tables_from_lines, detect_tables_from_rects,
         detect_tables_from_struct_tree, detect_tables_with_page_width, try_build_rect_guided_table,
@@ -1464,10 +1536,7 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
     } = context;
 
     if items.is_empty() {
-        return convert::MarkdownLayoutResult {
-            markdown: String::new(),
-            blocks: Vec::new(),
-        };
+        return MarkdownConversionOutput::default();
     }
 
     // Table detection must retain the original collection because short
@@ -1560,8 +1629,6 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
         let group = page_groups.get(&page).unwrap();
         let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
-        let explicit_toc_page =
-            page_has_explicit_toc_role(struct_roles.and_then(|roles| roles.get(&page)));
 
         // Chart-bar regions: bar charts drawn as filled rects read as cell
         // rects or aligned text and get gridded into phantom tables. Their
@@ -1705,12 +1772,6 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
 
         for (band_items, band_index_map, band_rects, band_lines) in &band_specs {
             if band_items.is_empty() {
-                continue;
-            }
-            // An explicit PDF TOC/TOCI structure is stronger evidence than a
-            // visual grid hypothesis. Keep the page in document flow so each
-            // contents entry remains an independent line and block.
-            if explicit_toc_page {
                 continue;
             }
 
@@ -1949,7 +2010,7 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
         // 5. Thin-rect border synthesis: last resort for PDFs that draw table
         //    borders as thin filled rectangles (common in spreadsheet exports).
         //    Only runs when ALL other methods found nothing on this page.
-        if !explicit_toc_page && !page_tables.contains_key(&page) {
+        if !table_output.has_detected_tables_on_page(page) {
             let page_rects: Vec<&crate::types::PdfRect> =
                 rects.iter().filter(|r| r.page == page).collect();
             let mut synth_lines: Vec<crate::types::PdfLine> = Vec::new();
@@ -2009,11 +2070,7 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
         // any band, retry heuristic detection with all items as a single band.
         // This catches borderless tables whose text-column alignment was
         // misclassified as page-layout columns.
-        if !explicit_toc_page
-            && was_split
-            && !page_tables.contains_key(&page)
-            && !merged_band.0.is_empty()
-        {
+        if was_split && !table_output.has_tables_on_page(page) && !merged_band.0.is_empty() {
             let (ref band_items, ref band_index_map, _, _) = merged_band;
             log::debug!(
                 "page {}: merged-band retry ({} items, was_split={})",
@@ -2098,7 +2155,6 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
                 img.y,
                 img.x,
                 img_md,
-                Vec::new(),
                 page_chart_prose_orders.get(&img.page).copied(),
             ));
     }
@@ -2353,16 +2409,6 @@ pub(crate) fn layout_from_items_with_rects_and_lines(
         #[cfg(feature = "ocr")]
         detected_tables,
     }
-}
-
-pub(crate) fn to_markdown_from_items_with_rects_and_lines(
-    items: Vec<TextItem>,
-    options: MarkdownOptions,
-    rects: &[crate::types::PdfRect],
-    pdf_lines: &[crate::types::PdfLine],
-    context: MarkdownDocumentContext<'_>,
-) -> String {
-    layout_from_items_with_rects_and_lines(items, options, rects, pdf_lines, context).markdown
 }
 
 #[cfg(test)]
@@ -2639,7 +2685,7 @@ mod tests {
             width: 5.0,
             height: 10.0,
             font: String::new(),
-            font_resource: String::new(),
+            font_tag: String::new(),
             font_size: 10.0,
             page,
             is_bold: false,
@@ -2648,7 +2694,6 @@ mod tests {
             is_strikeout: false,
             item_type: crate::types::ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -2678,7 +2723,6 @@ mod tests {
                     width: 100.0,
                     height: 20.0,
                     page: 1,
-                    ..Default::default()
                 });
             }
         }
@@ -2837,7 +2881,6 @@ mod tests {
             width: 440.0,
             height: 150.0,
             page: 1,
-            ..Default::default()
         }];
         for (x, height) in [(120.0, 55.0), (210.0, 90.0), (300.0, 70.0), (390.0, 115.0)] {
             rects.push(PdfRect {
@@ -2846,7 +2889,6 @@ mod tests {
                 width: 45.0,
                 height,
                 page: 1,
-                ..Default::default()
             });
         }
         // A second connected family keeps the bar cluster above the detector's
@@ -2863,7 +2905,6 @@ mod tests {
                 width: 45.0,
                 height,
                 page: 1,
-                ..Default::default()
             });
         }
 
@@ -3286,19 +3327,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn explicit_contents_structure_selects_document_flow() {
-        let contents = HashMap::from([
-            (3, crate::structure_tree::StructRole::TOCI),
-            (6, crate::structure_tree::StructRole::Reference),
-        ]);
-        let prose = HashMap::from([(3, crate::structure_tree::StructRole::P)]);
-
-        assert!(page_has_explicit_toc_role(Some(&contents)));
-        assert!(!page_has_explicit_toc_role(Some(&prose)));
-        assert!(!page_has_explicit_toc_role(None));
-    }
-
     /// 4-row × 2-col ruled grid from x=100..300 (rows every 20pt from y=600).
     fn ruled_cluster_rects() -> Vec<PdfRect> {
         let mut rects = Vec::new();
@@ -3310,7 +3338,6 @@ mod tests {
                     width: 100.0,
                     height: 20.0,
                     page: 1,
-                    ..Default::default()
                 });
             }
         }
@@ -3420,7 +3447,6 @@ mod tests {
                 width: 10.0,
                 height: 10.0,
                 page: 1,
-                ..Default::default()
             })
             .collect();
         assert!(split_from_hint_regions(&items, &rects, 1).is_empty());
@@ -3438,7 +3464,6 @@ mod tests {
                 width: 10.0,
                 height: 10.0,
                 page: 1,
-                ..Default::default()
             })
             .collect();
         assert!(split_from_hint_regions(&items, &rects, 1).is_empty());
@@ -3471,201 +3496,5 @@ mod tests {
             split.is_empty(),
             "label+number table should not be split side-by-side"
         );
-    }
-
-    fn paragraph_item(text: &str, y: f32) -> TextItem {
-        paragraph_item_at(text, 72.0, y)
-    }
-
-    fn paragraph_item_at(text: &str, x: f32, y: f32) -> TextItem {
-        TextItem {
-            text: text.to_string(),
-            x,
-            y,
-            width: text.len() as f32 * 6.0,
-            height: 12.0,
-            font: "Helvetica".to_string(),
-            font_size: 12.0,
-            page: 1,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn structured_paragraph_joins_wrapped_positioned_lines() {
-        let items = vec![
-            paragraph_item("A warning paragraph wraps", 720.0),
-            paragraph_item("onto another visual line", 706.0),
-            paragraph_item("before it ends.", 692.0),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 1);
-        assert_eq!(
-            paragraphs[0].text,
-            "A warning paragraph wraps onto another visual line before it ends."
-        );
-    }
-
-    #[test]
-    fn structured_paragraph_splits_on_paragraph_gap() {
-        let items = vec![
-            paragraph_item("First paragraph line one", 720.0),
-            paragraph_item("continues here.", 706.0),
-            paragraph_item("Second paragraph starts.", 670.0),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 2);
-        assert_eq!(
-            paragraphs[0].text,
-            "First paragraph line one continues here."
-        );
-        assert_eq!(paragraphs[1].text, "Second paragraph starts.");
-    }
-
-    #[test]
-    fn structured_paragraph_retains_source_item_indices() {
-        let items = vec![
-            paragraph_item("First visual line", 720.0),
-            paragraph_item("second visual line.", 706.0),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs[0].item_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn structured_paragraphs_do_not_interleave_aligned_prose_columns() {
-        let mut items = Vec::new();
-        for line in 0..12 {
-            items.push(paragraph_item_at(
-                &format!("Left column prose line {line}"),
-                48.0,
-                700.0 - line as f32 * 14.0,
-            ));
-        }
-        for line in 0..12 {
-            items.push(paragraph_item_at(
-                &format!("Right column prose line {line}"),
-                340.0,
-                700.0 - line as f32 * 14.0,
-            ));
-        }
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 2);
-        assert!(paragraphs[0].text.contains("Left column prose line 0"));
-        assert!(!paragraphs[0].text.contains("Right column"));
-        assert!(paragraphs[1].text.contains("Right column prose line 0"));
-        assert!(!paragraphs[1].text.contains("Left column"));
-    }
-
-    #[test]
-    fn structured_paragraphs_detect_columns_inside_one_page_section() {
-        let mut items = vec![
-            paragraph_item_at("A full-width introduction", 42.0, 630.0),
-            paragraph_item_at("continues on its second line.", 42.0, 614.0),
-        ];
-        for (column, (x, lines)) in [(42.0, 9), (216.0, 6), (389.0, 4)].into_iter().enumerate() {
-            for line in 0..lines {
-                let mut item = paragraph_item_at(
-                    &format!("Column {column} prose line {line}"),
-                    x,
-                    571.0 - line as f32 * 11.2,
-                );
-                item.width = if column == 0 { 154.0 } else { 153.0 };
-                items.push(item);
-            }
-        }
-        items.push(paragraph_item_at("The next section", 42.0, 454.0));
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 5);
-        for column in 0..3 {
-            let paragraph = &paragraphs[column + 1];
-            assert!(paragraph.text.contains(&format!("Column {column} prose")));
-            assert!(!paragraph
-                .text
-                .contains(&format!("Column {} prose", (column + 1) % 3)));
-        }
-    }
-
-    #[test]
-    fn structured_paragraphs_split_hanging_bullet_alternatives() {
-        let items = vec![
-            paragraph_item_at("•", 88.8, 512.5),
-            paragraph_item_at("Either conducted directly via a cable", 106.8, 512.5),
-            paragraph_item_at("and continued on the next visual line.", 106.8, 497.2),
-            paragraph_item_at("•", 88.8, 450.7),
-            paragraph_item_at(
-                "Or amplified and converted to a 4-20 mA signal",
-                106.8,
-                450.7,
-            ),
-            paragraph_item_at("before being sent to the central unit.", 106.8, 435.4),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 2);
-        assert_eq!(
-            paragraphs[0].text,
-            "•Either conducted directly via a cable and continued on the next visual line."
-        );
-        assert_eq!(
-            paragraphs[1].text,
-            "•Or amplified and converted to a 4-20 mA signal before being sent to the central unit."
-        );
-    }
-
-    #[test]
-    fn structured_paragraphs_keep_image_placeholders_only_as_raw_items() {
-        let items = vec![
-            paragraph_item("Real paragraph text.", 720.0),
-            paragraph_item("[Image: Im0]", 706.0),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 1);
-        assert_eq!(paragraphs[0].text, "Real paragraph text.");
-        assert_eq!(paragraphs[0].item_indices, vec![0]);
-    }
-
-    #[test]
-    fn structured_paragraphs_do_not_duplicate_table_items() {
-        let items = vec![
-            paragraph_item("Real paragraph text.", 720.0),
-            paragraph_item("Table cell", 680.0),
-        ];
-        let excluded = std::collections::HashSet::from([1]);
-
-        let paragraphs = infer_structured_paragraphs_excluding(&items, &excluded);
-
-        assert_eq!(paragraphs.len(), 1);
-        assert_eq!(paragraphs[0].text, "Real paragraph text.");
-        assert_eq!(paragraphs[0].item_indices, vec![0]);
-    }
-
-    #[test]
-    fn structured_paragraphs_keep_toc_entries_separate() {
-        let items = vec![
-            paragraph_item("1 Introduction ................................ 1", 720.0),
-            paragraph_item("2 Installation ................................. 7", 706.0),
-            paragraph_item("3 Maintenance ................................. 19", 692.0),
-        ];
-
-        let paragraphs = infer_structured_paragraphs(&items);
-
-        assert_eq!(paragraphs.len(), 3);
-        assert_eq!(paragraphs[0].item_indices, vec![0]);
-        assert_eq!(paragraphs[1].item_indices, vec![1]);
-        assert_eq!(paragraphs[2].item_indices, vec![2]);
     }
 }

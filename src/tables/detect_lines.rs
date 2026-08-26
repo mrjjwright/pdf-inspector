@@ -2116,7 +2116,7 @@ mod tests {
             width: 30.0,
             height: 10.0,
             font: "F1".into(),
-            font_resource: "F1".into(),
+            font_tag: String::new(),
             font_size: 10.0,
             page,
             is_bold: false,
@@ -2125,7 +2125,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -2161,7 +2160,6 @@ mod tests {
             width: 280.0,
             height: 240.0,
             page: 1,
-            ..Default::default()
         }];
 
         assert_eq!(
@@ -2218,7 +2216,6 @@ mod tests {
             width: 592.0,
             height: 240.0,
             page: 1,
-            ..Default::default()
         }];
 
         assert_eq!(
@@ -2286,7 +2283,6 @@ mod tests {
             width: 912.0,
             height: 240.0,
             page: 1,
-            ..Default::default()
         }];
 
         assert_eq!(

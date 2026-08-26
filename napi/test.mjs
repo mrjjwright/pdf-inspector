@@ -13,7 +13,7 @@ import {
   extractTextInRegions,
   detectVectorGridInRegion,
   extractPagesMarkdown,
-  extractStructuredPages,
+  extractPagesMarkdownAsync,
 } from './index.js';
 
 const fixture = readFileSync('../tests/fixtures/thermo-freon12.pdf');
@@ -85,47 +85,45 @@ assert.ok(page1Items.length > 0);
 assert.ok(page1Items.every(i => i.page === 1));
 console.log('  extractTextWithPositions with pages: OK');
 
-// --- extractStructuredPages ---
-console.log('Testing extractStructuredPages...');
-const tableFixture = readFileSync('../tests/fixtures/forecast_table_chart.pdf');
-const structured = extractStructuredPages(tableFixture);
-assert.equal(structured.schemaVersion, 'pdf-inspector.structured.v6');
-assert.ok(structured.capabilities.includes('native_text_provenance'));
-assert.ok(structured.capabilities.includes('read_only'));
-assert.ok(structured.pages.length > 0);
-assert.ok(structured.pages[0].pageBox.length === 4);
-assert.ok(structured.pages[0].pageXref > 0);
-assert.equal(structured.pages[0].pageXrefGeneration, 0);
-assert.ok(structured.pages[0].items.length > 0);
-assert.ok(structured.pages[0].rawItems.length >= structured.pages[0].items.length);
-assert.ok(structured.capabilities.includes('semantic_text_items'));
-assert.ok(structured.capabilities.includes('raw_text_items'));
-assert.ok(structured.capabilities.includes('canonical_layout_blocks'));
-assert.ok(structured.pages[0].blocks.length > 0);
-const canonicalSemanticItems = extractTextWithPositions(tableFixture);
-assert.deepEqual(
-  structured.pages.flatMap(page => page.items.map(item => item.text)),
-  canonicalSemanticItems.map(item => item.text),
+// mcid: undefined on untagged PDFs, numeric on tagged marked content
+assert.ok(items.every(i => i.mcid === undefined || typeof i.mcid === 'number'));
+const taggedItems = extractTextWithPositions(taggedFixture);
+assert.ok(
+  taggedItems.some(i => typeof i.mcid === 'number'),
+  'tagged PDF text items should carry Marked Content IDs',
 );
-assert.ok(structured.pages[0].items.some(item => item.sourceLocators.length > 0));
-assert.ok(structured.pages[0].paragraphs.length > 0);
-assert.ok(structured.pages[0].paragraphs[0].itemIndices.length > 0);
-assert.ok(structured.capabilities.includes('inferred_paragraphs'));
-const sourcedItem = structured.pages[0].items.find(item => item.sourceLocators.length > 0);
-assert.equal(sourcedItem.sourceLocators[0].pageObject.object, structured.pages[0].pageXref);
-assert.ok(sourcedItem.sourceLocators[0].contentStream.object > 0);
-assert.ok(Buffer.isBuffer(sourcedItem.sourceLocators[0].rawBytes));
-assert.ok(sourcedItem.sourceLocators[0].decodedText.length > 0);
-assert.equal(sourcedItem.sourceLocators[0].textMatrix.length, 6);
-assert.equal(sourcedItem.sourceLocators[0].ctm.length, 6);
-assert.ok(structured.pages[0].tables.length > 0);
-assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
-if (structured.pages[0].images.length > 0) {
-  assert.ok(structured.pages[0].images[0].resourcePath.length > 0);
-  assert.ok(structured.pages[0].images[0].paintSource.pageObject.object > 0);
-}
-assert.ok('mcid' in structured.pages[0].items[0]);
-console.log('  extractStructuredPages: OK');
+console.log('  extractTextWithPositions mcid: OK');
+
+// --- extractStructureElements ---
+console.log('Testing extractStructureElements...');
+const structureElements = extractStructureElements(taggedFixture);
+assert.ok(structureElements.length > 0);
+assert.ok(structureElements.every(e => typeof e.page === 'number'));
+assert.ok(structureElements.every(e => typeof e.mcid === 'number'));
+assert.ok(structureElements.every(e => typeof e.role === 'string' && e.role.length > 0));
+assert.ok(
+  structureElements.some(e => e.role === 'H1'),
+  'tagged fixture should surface H1 heading roles',
+);
+
+// (page, mcid) joins against extractTextWithPositions to recover heading text
+const h1Refs = new Set(
+  structureElements.filter(e => e.role === 'H1').map(e => `${e.page}:${e.mcid}`),
+);
+const h1Text = taggedItems
+  .filter(i => typeof i.mcid === 'number' && h1Refs.has(`${i.page}:${i.mcid}`))
+  .map(i => i.text)
+  .join('');
+assert.ok(h1Text.trim().length > 0, 'H1 join should recover heading text');
+
+// pages filter is 1-indexed, matching TextItem.page
+const page1Elements = extractStructureElements(taggedFixture, [1]);
+assert.ok(page1Elements.length > 0);
+assert.ok(page1Elements.every(e => e.page === 1));
+
+// untagged PDFs yield an empty array
+assert.deepEqual(extractStructureElements(fixture), []);
+console.log('  extractStructureElements: OK');
 
 // --- extractTextInRegions ---
 console.log('Testing extractTextInRegions...');

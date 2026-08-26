@@ -7,7 +7,7 @@ use crate::text_utils::{
     decode_text_string, effective_font_size, expand_ligatures, is_bold_font, is_italic_font,
 };
 use crate::tounicode::FontCMaps;
-use crate::types::{ItemType, PageExtraction, PdfLine, PdfRect, PdfSourceLocator, Rgb, TextItem};
+use crate::types::{ItemType, PageExtraction, PdfLine, PdfRect, TextItem};
 use crate::PdfError;
 use log::trace;
 use lopdf::{Document, Encoding, Object, ObjectId};
@@ -16,115 +16,11 @@ use std::collections::HashMap;
 use super::fonts::{
     build_font_encodings, build_font_widths, build_type3_scales, compute_string_width_ts,
     descriptor_style_flags, extract_text_from_operand, get_font_file2_obj_num, get_operand_bytes,
-    strip_subset_prefix, CMapDecisionCache, FontStyleCache,
+    CMapDecisionCache, FontStyleCache,
 };
 use super::underline::UnderlineLine;
 use super::xobjects::{extract_form_xobject_text, get_page_xobjects, FormWalkBudget, XObjectType};
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
-
-/// Colour a `g`/`G` operand paints: DeviceGray to RGB.
-pub(crate) fn gray_rgb(gray: f32) -> Rgb {
-    Rgb {
-        r: gray,
-        g: gray,
-        b: gray,
-    }
-}
-
-/// Colour a `k`/`K` operand paints: DeviceCMYK to RGB, the standard
-/// non-colour-managed conversion `component = (1 - x)(1 - k)`.
-pub(crate) fn cmyk_rgb(c: f32, m: f32, y: f32, k: f32) -> Rgb {
-    Rgb {
-        r: (1.0 - c) * (1.0 - k),
-        g: (1.0 - m) * (1.0 - k),
-        b: (1.0 - y) * (1.0 - k),
-    }
-}
-
-/// Colour a `sc`/`scn` operand list paints, by component count: 1 = gray,
-/// 3 = RGB, 4 = CMYK. Anything else (patterns, named colourants, unknown
-/// spaces) is unresolvable and reported as `None`.
-pub(crate) fn components_rgb(nums: &[f32]) -> Option<Rgb> {
-    match nums.len() {
-        1 => Some(gray_rgb(nums[0])),
-        3 => Some(Rgb {
-            r: nums[0],
-            g: nums[1],
-            b: nums[2],
-        }),
-        4 => Some(cmyk_rgb(nums[0], nums[1], nums[2], nums[3])),
-        _ => None,
-    }
-}
-
-/// Colour the glyphs paint with. Stroke-only text render modes (`Tr 1` and
-/// its clipping variant `Tr 5`) paint the stroking colour; every other mode
-/// fills.
-fn glyph_color(
-    text_rendering_mode: i32,
-    fill_color: Option<Rgb>,
-    stroke_color: Option<Rgb>,
-) -> Option<Rgb> {
-    if text_rendering_mode == 1 || text_rendering_mode == 5 {
-        stroke_color
-    } else {
-        fill_color
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text_source(
-    base: &PdfSourceLocator,
-    operand_index: Option<u32>,
-    raw_bytes: Vec<u8>,
-    decoded_text: String,
-    text_matrix: [f32; 6],
-    ctm: [f32; 6],
-    font_resource: &str,
-    font_size: f32,
-    text_render_mode: i32,
-    char_spacing: f32,
-    word_spacing: f32,
-    text_rise: f32,
-    fill_color: Option<Rgb>,
-    stroke_color: Option<Rgb>,
-) -> PdfSourceLocator {
-    let mut source = base.clone();
-    source.operand_index = operand_index;
-    source.raw_bytes = raw_bytes;
-    source.decoded_text = decoded_text;
-    source.text_matrix = Some(text_matrix);
-    source.ctm = Some(ctm);
-    source.font_resource = font_resource.to_string();
-    source.font_size = font_size;
-    source.text_render_mode = text_render_mode;
-    source.char_spacing = char_spacing;
-    source.word_spacing = word_spacing;
-    source.text_rise = text_rise;
-    source.fill_color = fill_color;
-    source.stroke_color = stroke_color;
-    source
-}
-
-/// Record the colours a paint operator used on the `re` rects it painted.
-/// `fill`/`stroke` are `None` when that painting mode did not run.
-fn apply_paint_colors(
-    rects: &mut [PdfRect],
-    pending: &mut Vec<usize>,
-    fill: Option<Option<Rgb>>,
-    stroke: Option<Option<Rgb>>,
-) {
-    for index in pending.drain(..) {
-        if let Some(rect) = rects.get_mut(index) {
-            if let Some(fill) = fill {
-                rect.fill_color = fill;
-            }
-            if let Some(stroke) = stroke {
-                rect.stroke_color = stroke;
-            }
-        }
-    }
-}
 
 /// Strip PDF comments (% to end of line) from content stream bytes.
 ///
@@ -253,48 +149,8 @@ pub(crate) fn extract_page_text_items(
     font_cmaps: &FontCMaps,
     include_invisible: bool,
     style_cache: &mut FontStyleCache,
-) -> Result<(PageExtraction, bool, bool), PdfError> {
-    extract_page_text_items_impl(
-        doc,
-        page_id,
-        page_num,
-        font_cmaps,
-        include_invisible,
-        style_cache,
-        true,
-    )
-}
-
-pub(crate) fn extract_page_text_items_raw(
-    doc: &Document,
-    page_id: ObjectId,
-    page_num: u32,
-    font_cmaps: &FontCMaps,
-    include_invisible: bool,
-    style_cache: &mut FontStyleCache,
-) -> Result<(PageExtraction, bool, bool), PdfError> {
-    extract_page_text_items_impl(
-        doc,
-        page_id,
-        page_num,
-        font_cmaps,
-        include_invisible,
-        style_cache,
-        false,
-    )
-}
-
-fn extract_page_text_items_impl(
-    doc: &Document,
-    page_id: ObjectId,
-    page_num: u32,
-    font_cmaps: &FontCMaps,
-    include_invisible: bool,
-    style_cache: &mut FontStyleCache,
-    merge_items: bool,
-) -> Result<(PageExtraction, bool, bool), PdfError> {
-    use lopdf::content::Content;
-
+    form_budget: &mut FormWalkBudget,
+) -> Result<(PageExtraction, bool, bool, bool), PdfError> {
     let mut items = Vec::new();
     let mut rects: Vec<PdfRect> = Vec::new();
     let mut clip_rects: Vec<PdfRect> = Vec::new();
@@ -319,8 +175,6 @@ fn extract_page_text_items_impl(
     // on the page, so treating every `re` as ink would underline text that
     // merely sits near an invisible clip boundary.
     let mut pending_re_rects: Vec<PdfRect> = Vec::new();
-    // Indices into `rects` for the `re` rects awaiting a paint operator.
-    let mut pending_re_indices: Vec<usize> = Vec::new();
     let mut painted_rects: Vec<PdfRect> = Vec::new();
 
     // Get fonts for encoding
@@ -396,66 +250,30 @@ fn extract_page_text_items_impl(
     // Get XObjects (images) from page resources
     let xobjects = get_page_xobjects(doc, page_id);
 
-    // Keep the existing combined-stream decode semantics, while separately
-    // decoding each stream to map operations back to native stream identity.
-    // A few real PDFs split malformed tokens across stream boundaries; the
-    // combined decoder recovers those exactly as the historical extractor did.
-    let mut combined_data = Vec::new();
-    let mut candidate_sources = Vec::new();
-    for stream_id in doc.get_page_contents(page_id) {
-        let stream = doc
-            .get_object(stream_id)
-            .and_then(Object::as_stream)
-            .map_err(|e| PdfError::Parse(e.to_string()))?;
-        let data = stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone());
-        combined_data.extend_from_slice(&data);
-        combined_data.push(b'\n');
-        if let Ok(decoded) = Content::decode(&strip_pdf_comments(&data)) {
-            for operation_index in 0..decoded.operations.len() {
-                candidate_sources.push(PdfSourceLocator {
-                    page_object: page_id.into(),
-                    container_path: vec![page_id.into()],
-                    content_stream: Some(stream_id.into()),
-                    operation_index: operation_index as u32,
-                    operand_index: None,
-                    ..Default::default()
-                });
-            }
-        }
-    }
-    let operations = Content::decode(&strip_pdf_comments(&combined_data))
-        .map_err(|e| PdfError::Parse(e.to_string()))?
-        .operations;
-    let operation_sources = if candidate_sources.len() == operations.len() {
-        candidate_sources
-    } else {
-        // Preserve compatibility for malformed cross-stream tokens. Their
-        // stream cannot be named honestly after recovery, but page and global
-        // operation identity remain explicit.
-        (0..operations.len())
-            .map(|operation_index| PdfSourceLocator {
-                page_object: page_id.into(),
-                container_path: vec![page_id.into()],
-                content_stream: None,
-                operation_index: operation_index as u32,
-                operand_index: None,
-                ..Default::default()
-            })
-            .collect()
-    };
+    // Get content
+    let content_data = doc
+        .get_page_content(page_id)
+        .map_err(|e| PdfError::Parse(e.to_string()))?;
 
-    const MAX_OPERATIONS: usize = 1_000_000;
-    if operations.len() > MAX_OPERATIONS {
-        log::warn!(
-            "page {}: skipping extraction — {} operations exceeds limit ({})",
-            page_num,
-            operations.len(),
-            MAX_OPERATIONS
-        );
-        return Ok(((Vec::new(), Vec::new(), Vec::new()), false, false));
-    }
+    // Strip PDF comments (% to end of line) from the content stream.
+    // Some PDF generators (e.g. PD4ML) embed comments that confuse lopdf's
+    // Content::decode parser, causing it to skip operators like ET and Q.
+    let content_data = strip_pdf_comments(&content_data);
+
+    let content = match super::content_decode::decode_content_bounded(
+        &content_data,
+        super::content_decode::MAX_PAGE_OPERATIONS,
+    )? {
+        Some(content) => content,
+        None => {
+            log::warn!(
+                "page {}: skipping extraction — content stream exceeds {} operations",
+                page_num,
+                super::content_decode::MAX_PAGE_OPERATIONS
+            );
+            return Ok(((Vec::new(), Vec::new(), Vec::new()), false, false, false));
+        }
+    };
 
     // Graphics state tracking
     let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0]; // Current Transformation Matrix
@@ -464,16 +282,11 @@ fn extract_page_text_items_impl(
                                           // so an include_invisible retry is attempted only when it can recover.
     let mut skipped_invisible = false;
     let mut line_width: f32 = 1.0;
-    // Initial colour in both PDF colour parameters is black (DeviceGray 0).
-    let mut fill_color: Option<Rgb> = Some(gray_rgb(0.0));
-    let mut stroke_color: Option<Rgb> = Some(gray_rgb(0.0));
     #[derive(Clone)]
     struct SavedGraphicsState {
         ctm: [f32; 6],
         text_rendering_mode: i32,
         line_width: f32,
-        fill_color: Option<Rgb>,
-        stroke_color: Option<Rgb>,
         char_spacing: f32,
         word_spacing: f32,
         text_rise: f32,
@@ -520,12 +333,7 @@ fn extract_page_text_items_impl(
         stack.iter().rev().find_map(|e| e.mcid)
     }
 
-    for (op, operation_source) in operations.iter().zip(&operation_sources) {
-        let source_for = |operand_index| {
-            let mut source = operation_source.clone();
-            source.operand_index = operand_index;
-            source
-        };
+    for op in &content.operations {
         trace!("{} {:?}", op.operator, op.operands);
         match op.operator.as_str() {
             "q" => {
@@ -534,8 +342,6 @@ fn extract_page_text_items_impl(
                     ctm,
                     text_rendering_mode,
                     line_width,
-                    fill_color,
-                    stroke_color,
                     char_spacing,
                     word_spacing,
                     text_rise,
@@ -550,8 +356,6 @@ fn extract_page_text_items_impl(
                     ctm = saved.ctm;
                     text_rendering_mode = saved.text_rendering_mode;
                     line_width = saved.line_width;
-                    fill_color = saved.fill_color;
-                    stroke_color = saved.stroke_color;
                     char_spacing = saved.char_spacing;
                     word_spacing = saved.word_spacing;
                     text_rise = saved.text_rise;
@@ -577,76 +381,6 @@ fn extract_page_text_items_impl(
             "w" => {
                 if let Some(width) = op.operands.first().and_then(get_number) {
                     line_width = width;
-                }
-            }
-            // ── Colour operators ─────────────────────────────────
-            // Lower case sets the non-stroking (fill) colour, upper case the
-            // stroking colour. Colours are converted to RGB here so that
-            // every consumer sees one colour model.
-            "g" | "G" => {
-                if let Some(gray) = op.operands.first().and_then(get_number) {
-                    let color = Some(gray_rgb(gray));
-                    if op.operator == "g" {
-                        fill_color = color;
-                    } else {
-                        stroke_color = color;
-                    }
-                }
-            }
-            "rg" | "RG" => {
-                if op.operands.len() >= 3 {
-                    let color = Some(Rgb {
-                        r: get_number(&op.operands[0]).unwrap_or(0.0),
-                        g: get_number(&op.operands[1]).unwrap_or(0.0),
-                        b: get_number(&op.operands[2]).unwrap_or(0.0),
-                    });
-                    if op.operator == "rg" {
-                        fill_color = color;
-                    } else {
-                        stroke_color = color;
-                    }
-                }
-            }
-            "k" | "K" => {
-                if op.operands.len() >= 4 {
-                    let color = Some(cmyk_rgb(
-                        get_number(&op.operands[0]).unwrap_or(0.0),
-                        get_number(&op.operands[1]).unwrap_or(0.0),
-                        get_number(&op.operands[2]).unwrap_or(0.0),
-                        get_number(&op.operands[3]).unwrap_or(0.0),
-                    ));
-                    if op.operator == "k" {
-                        fill_color = color;
-                    } else {
-                        stroke_color = color;
-                    }
-                }
-            }
-            "sc" | "scn" | "SC" | "SCN" => {
-                // Component counts identify the space: 1 gray, 3 RGB, 4 CMYK.
-                // A pattern name or a separation/indexed space yields no RGB
-                // we can honestly report, so the colour becomes unknown.
-                let nums: Vec<f32> = op.operands.iter().filter_map(get_number).collect();
-                let color = components_rgb(&nums);
-                if op.operator == "sc" || op.operator == "scn" {
-                    fill_color = color;
-                } else {
-                    stroke_color = color;
-                }
-            }
-            "cs" | "CS" => {
-                // Selecting a colour space resets the colour: black for the
-                // device spaces, unknown for anything we cannot resolve.
-                let color = match op.operands.first().and_then(|o| o.as_name().ok()) {
-                    Some(
-                        b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK",
-                    ) => Some(gray_rgb(0.0)),
-                    _ => None,
-                };
-                if op.operator == "cs" {
-                    fill_color = color;
-                } else {
-                    stroke_color = color;
                 }
             }
             "BT" => {
@@ -849,8 +583,12 @@ fn extract_page_text_items_impl(
                                 y,
                                 width,
                                 height: rendered_size,
-                                font: strip_subset_prefix(base_font).to_string(),
-                                font_resource: current_font.clone(),
+                                font: crate::extractor::fonts::item_font_name(
+                                    &current_font,
+                                    base_font,
+                                )
+                                .to_string(),
+                                font_tag: current_font.clone(),
                                 font_size: rendered_size,
                                 page: page_num,
                                 is_bold: is_bold_font(base_font) || desc_bold,
@@ -859,25 +597,6 @@ fn extract_page_text_items_impl(
                                 is_strikeout: false,
                                 item_type: ItemType::Text,
                                 mcid: current_mcid(&marked_content_stack),
-                                color: glyph_color(text_rendering_mode, fill_color, stroke_color),
-                                source_locators: vec![text_source(
-                                    operation_source,
-                                    None,
-                                    get_operand_bytes(&op.operands[0])
-                                        .unwrap_or_default()
-                                        .to_vec(),
-                                    text.clone(),
-                                    text_matrix,
-                                    ctm,
-                                    &current_font,
-                                    current_font_size,
-                                    text_rendering_mode,
-                                    char_spacing,
-                                    word_spacing,
-                                    text_rise,
-                                    fill_color,
-                                    stroke_color,
-                                )],
                             });
                         }
                     }
@@ -917,14 +636,16 @@ fn extract_page_text_items_impl(
                         let column_gap_threshold = space_threshold * 4.0;
 
                         // Track sub-items for column-gap splitting:
-                        // (text, start width, end width, native text operands)
-                        let mut sub_items: Vec<(String, f32, f32, Vec<PdfSourceLocator>)> =
-                            Vec::new();
+                        // (text, start_width_ts, end_width_ts)
+                        let mut sub_items: Vec<(String, f32, f32)> = Vec::new();
                         let mut current_text = String::new();
-                        let mut current_sources = Vec::new();
                         let mut sub_start_width_ts: f32 = 0.0;
                         let mut total_width_ts: f32 = 0.0;
-                        for (operand_index, element) in array.iter().enumerate() {
+                        // Positive TJ offsets beyond a space width move the pen
+                        // backward past painted glyphs — logical-order RTL
+                        // producers position runs right-to-left this way.
+                        let mut backward_jump = false;
+                        for element in array {
                             match element {
                                 Object::Integer(n) => {
                                     let n_val = *n as f32;
@@ -947,7 +668,6 @@ fn extract_page_text_items_impl(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
-                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -983,7 +703,6 @@ fn extract_page_text_items_impl(
                                             std::mem::take(&mut current_text),
                                             sub_start_width_ts,
                                             total_width_ts,
-                                            std::mem::take(&mut current_sources),
                                         ));
                                         total_width_ts += displacement;
                                         sub_start_width_ts = total_width_ts;
@@ -1026,33 +745,12 @@ fn extract_page_text_items_impl(
                                     &font_widths,
                                 ) {
                                     current_text.push_str(&text);
-                                    current_sources.push(text_source(
-                                        operation_source,
-                                        Some(operand_index as u32),
-                                        get_operand_bytes(element).unwrap_or_default().to_vec(),
-                                        text,
-                                        text_matrix,
-                                        ctm,
-                                        &current_font,
-                                        current_font_size,
-                                        text_rendering_mode,
-                                        char_spacing,
-                                        word_spacing,
-                                        text_rise,
-                                        fill_color,
-                                        stroke_color,
-                                    ));
                                 }
                             }
                         }
                         // Flush remaining text
                         if !is_invisible && !current_text.trim().is_empty() {
-                            sub_items.push((
-                                current_text,
-                                sub_start_width_ts,
-                                total_width_ts,
-                                current_sources,
-                            ));
+                            sub_items.push((current_text, sub_start_width_ts, total_width_ts));
                         }
                         // Emit one TextItem per sub-item
                         if !sub_items.is_empty() {
@@ -1073,7 +771,15 @@ fn extract_page_text_items_impl(
                                 .copied()
                                 .unwrap_or((false, false));
                             let scale_x = text_matrix[0] * ctm[0] + text_matrix[1] * ctm[2];
-                            for (text, start_w, end_w, sources) in &sub_items {
+                            // Rotated matrices carry no horizontal evidence:
+                            // stay neutral unless the advance is x-dominant.
+                            let scale_y = text_matrix[0] * ctm[1] + text_matrix[1] * ctm[3];
+                            let horizontal_advance = scale_x.abs() > scale_y.abs();
+                            // The op-wide backtrack marker votes once per op —
+                            // per-sub-run geometry (mirrored matrices) still
+                            // votes per sub-run, symmetric with candidates.
+                            let mut op_backtrack_voted = false;
+                            for (text, start_w, end_w) in &sub_items {
                                 let offset_tm = [
                                     text_matrix[0],
                                     text_matrix[1],
@@ -1110,8 +816,12 @@ fn extract_page_text_items_impl(
                                     y,
                                     width,
                                     height: rendered_size,
-                                    font: strip_subset_prefix(base_font).to_string(),
-                                    font_resource: current_font.clone(),
+                                    font: crate::extractor::fonts::item_font_name(
+                                        &current_font,
+                                        base_font,
+                                    )
+                                    .to_string(),
+                                    font_tag: current_font.clone(),
                                     font_size: rendered_size,
                                     page: page_num,
                                     is_bold: is_bold_font(base_font) || desc_bold,
@@ -1120,12 +830,6 @@ fn extract_page_text_items_impl(
                                     is_strikeout: false,
                                     item_type: ItemType::Text,
                                     mcid: current_mcid(&marked_content_stack),
-                                    color: glyph_color(
-                                        text_rendering_mode,
-                                        fill_color,
-                                        stroke_color,
-                                    ),
-                                    source_locators: sources.clone(),
                                 });
                             }
                         }
@@ -1233,8 +937,12 @@ fn extract_page_text_items_impl(
                                 y,
                                 width,
                                 height: rendered_size,
-                                font: strip_subset_prefix(base_font).to_string(),
-                                font_resource: current_font.clone(),
+                                font: crate::extractor::fonts::item_font_name(
+                                    &current_font,
+                                    base_font,
+                                )
+                                .to_string(),
+                                font_tag: current_font.clone(),
                                 font_size: rendered_size,
                                 page: page_num,
                                 is_bold: is_bold_font(base_font) || desc_bold,
@@ -1243,25 +951,6 @@ fn extract_page_text_items_impl(
                                 is_strikeout: false,
                                 item_type: ItemType::Text,
                                 mcid: current_mcid(&marked_content_stack),
-                                color: glyph_color(text_rendering_mode, fill_color, stroke_color),
-                                source_locators: vec![text_source(
-                                    operation_source,
-                                    None,
-                                    get_operand_bytes(&op.operands[0])
-                                        .unwrap_or_default()
-                                        .to_vec(),
-                                    text.clone(),
-                                    text_matrix,
-                                    ctm,
-                                    &current_font,
-                                    current_font_size,
-                                    text_rendering_mode,
-                                    char_spacing,
-                                    word_spacing,
-                                    text_rise,
-                                    fill_color,
-                                    stroke_color,
-                                )],
                             });
                         }
                     }
@@ -1281,7 +970,7 @@ fn extract_page_text_items_impl(
 
                         if let Some(xobj_type) = xobjects.get(&xobj_name) {
                             match xobj_type {
-                                XObjectType::Image(_) => {
+                                XObjectType::Image => {
                                     // Emit a positional placeholder for the image
                                     // so downstream consumers (layout-aware
                                     // pipelines, figure-OCR routers) can locate
@@ -1298,7 +987,7 @@ fn extract_page_text_items_impl(
                                         width,
                                         height,
                                         font: String::new(),
-                                        font_resource: String::new(),
+                                        font_tag: String::new(),
                                         font_size: 0.0,
                                         page: page_num,
                                         is_bold: false,
@@ -1307,15 +996,12 @@ fn extract_page_text_items_impl(
                                         is_strikeout: false,
                                         item_type: ItemType::Image,
                                         mcid: current_mcid(&marked_content_stack),
-                                        color: None,
-                                        source_locators: vec![source_for(None)],
                                     });
                                 }
                                 XObjectType::Form(form_id) => {
                                     // Extract text from Form XObject
                                     extract_form_xobject_text(
                                         doc,
-                                        page_id,
                                         *form_id,
                                         page_num,
                                         font_cmaps,
@@ -1414,8 +1100,12 @@ fn extract_page_text_items_impl(
                                     y,
                                     width,
                                     height: rendered_size,
-                                    font: strip_subset_prefix(base_font).to_string(),
-                                    font_resource: current_font.clone(),
+                                    font: crate::extractor::fonts::item_font_name(
+                                        &current_font,
+                                        base_font,
+                                    )
+                                    .to_string(),
+                                    font_tag: current_font.clone(),
                                     font_size: rendered_size,
                                     page: page_num,
                                     is_bold: is_bold_font(base_font) || desc_bold,
@@ -1426,27 +1116,6 @@ fn extract_page_text_items_impl(
                                     mcid: entry
                                         .mcid
                                         .or_else(|| current_mcid(&marked_content_stack)),
-                                    color: glyph_color(
-                                        text_rendering_mode,
-                                        fill_color,
-                                        stroke_color,
-                                    ),
-                                    source_locators: vec![text_source(
-                                        operation_source,
-                                        None,
-                                        Vec::new(),
-                                        at.clone(),
-                                        start_tm,
-                                        ctm,
-                                        &current_font,
-                                        current_font_size,
-                                        text_rendering_mode,
-                                        char_spacing,
-                                        word_spacing,
-                                        rise,
-                                        fill_color,
-                                        stroke_color,
-                                    )],
                                 });
                             }
                         }
@@ -1473,17 +1142,12 @@ fn extract_page_text_items_impl(
                         width: w_dev,
                         height: h_dev,
                         page: page_num,
-                        // Filled in by the paint operator that confirms this
-                        // rect — a colour is only real once it paints.
-                        fill_color: None,
-                        stroke_color: None,
                     };
                     // Underline detection must only see rects that are
                     // actually painted — a `re` used purely as a clip path
                     // (`re W n`) or discarded (`re n`) draws nothing. Hold
                     // the rect as pending until a paint operator confirms it.
                     pending_re_rects.push(rect.clone());
-                    pending_re_indices.push(rects.len());
                     rects.push(rect);
                 }
             }
@@ -1552,12 +1216,6 @@ fn extract_page_text_items_impl(
                         page: page_num,
                     });
                 }
-                apply_paint_colors(
-                    &mut rects,
-                    &mut pending_re_indices,
-                    None,
-                    Some(stroke_color),
-                );
                 painted_rects.append(&mut pending_re_rects);
                 pending_subpaths.clear();
                 path_subpath_start = None;
@@ -1592,12 +1250,6 @@ fn extract_page_text_items_impl(
                         page: page_num,
                     });
                 }
-                apply_paint_colors(
-                    &mut rects,
-                    &mut pending_re_indices,
-                    Some(fill_color),
-                    Some(stroke_color),
-                );
                 painted_rects.append(&mut pending_re_rects);
                 pending_subpaths.clear();
                 path_subpath_start = None;
@@ -1652,13 +1304,10 @@ fn extract_page_text_items_impl(
                                 width: w_dev,
                                 height: h_dev,
                                 page: page_num,
-                                fill_color,
-                                stroke_color: None,
                             });
                         }
                     }
                 }
-                apply_paint_colors(&mut rects, &mut pending_re_indices, Some(fill_color), None);
                 painted_rects.append(&mut pending_re_rects);
                 pending_lines.clear();
                 path_subpath_start = None;
@@ -1719,9 +1368,6 @@ fn extract_page_text_items_impl(
                             width: w_dev,
                             height: h_dev,
                             page: page_num,
-                            // A clip path paints nothing, so it has no colour.
-                            fill_color: None,
-                            stroke_color: None,
                         });
                     }
                 }
@@ -1731,7 +1377,6 @@ fn extract_page_text_items_impl(
                 // end path (no-op): discard — including any `re` rects that
                 // were only ever part of a clip path (`re W n`), which draw
                 // no ink and must not feed underline detection.
-                pending_re_indices.clear();
                 pending_re_rects.clear();
                 pending_lines.clear();
                 pending_subpaths.clear();
@@ -1799,12 +1444,14 @@ fn extract_page_text_items_impl(
         page_num,
     );
 
-    let items = if merge_items {
-        super::merge_subscript_items(super::merge_text_items(items))
-    } else {
-        items
-    };
-    Ok(((items, rects, lines), has_gid_fonts, coords_rotated))
+    let items = super::merge_text_items(items);
+    let items = super::merge_subscript_items(items);
+    Ok((
+        (items, rects, lines),
+        has_gid_fonts,
+        coords_rotated,
+        skipped_invisible,
+    ))
 }
 
 /// Counts of text operators with horizontal vs rotated combined matrices.
@@ -1953,7 +1600,6 @@ mod tests {
             width: w,
             height: h,
             page,
-            ..Default::default()
         }
     }
 

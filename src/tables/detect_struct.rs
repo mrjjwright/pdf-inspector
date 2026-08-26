@@ -21,121 +21,6 @@ struct MatchedCell {
     y: Option<f32>,
 }
 
-fn rehome_formula_suffix_items(raw_rows: &mut [Vec<MatchedCell>], items: &[TextItem]) {
-    let mut locations = HashMap::new();
-    for (row_idx, row) in raw_rows.iter().enumerate() {
-        for (col_idx, cell) in row.iter().enumerate() {
-            for &item_idx in &cell.item_indices {
-                locations.insert(item_idx, (row_idx, col_idx));
-            }
-        }
-    }
-
-    let candidates = locations.keys().copied().collect::<Vec<_>>();
-    for item_idx in candidates {
-        let item = &items[item_idx];
-        let text = item.text.trim();
-        let is_script_digit =
-            item.font_size > 0.0 && text.chars().all(|ch| ch.is_ascii_digit()) && text.len() <= 4;
-        let is_close = !text.is_empty() && text.chars().all(|ch| matches!(ch, ')' | ']' | '}'));
-        if !is_script_digit && !is_close {
-            continue;
-        }
-
-        let parent = locations
-            .keys()
-            .copied()
-            .filter(|&other_idx| other_idx != item_idx)
-            .filter_map(|other_idx| {
-                let other = &items[other_idx];
-                if other.page != item.page || other.x > item.x {
-                    return None;
-                }
-                let gap = item.x - (other.x + other.width);
-                let y_gap = (item.y - other.y).abs();
-                if !(-1.5..=3.0).contains(&gap) || y_gap > 4.0 {
-                    return None;
-                }
-                if is_script_digit
-                    && (y_gap < 0.8
-                        || !other.text.trim().ends_with(|ch: char| ch.is_alphabetic())
-                        || item.font_size >= other.font_size * 0.85)
-                {
-                    return None;
-                }
-                Some((other_idx, y_gap + gap.abs()))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index);
-
-        let Some(parent_idx) = parent else { continue };
-        let Some(&from) = locations.get(&item_idx) else {
-            continue;
-        };
-        let Some(&to) = locations.get(&parent_idx) else {
-            continue;
-        };
-        if from == to {
-            continue;
-        }
-        raw_rows[from.0][from.1]
-            .item_indices
-            .retain(|&index| index != item_idx);
-        raw_rows[to.0][to.1].item_indices.push(item_idx);
-        locations.insert(item_idx, to);
-    }
-
-    for row in raw_rows {
-        for cell in row {
-            let mut cell_items = cell
-                .item_indices
-                .iter()
-                .map(|&index| &items[index])
-                .collect::<Vec<_>>();
-            cell_items.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
-            cell.text = super::grid::join_cell_items(&cell_items);
-            cell.x = cell_items.iter().map(|item| item.x).reduce(f32::min);
-            cell.y = cell_items.iter().map(|item| item.y).reduce(f32::max);
-        }
-    }
-}
-
-fn append_struct_cell_text(output: &mut String, text: &str) {
-    let trimmed = text.trim();
-    let is_digit_suffix =
-        !trimmed.is_empty() && trimmed.len() <= 4 && trimmed.chars().all(|ch| ch.is_ascii_digit());
-    if is_digit_suffix {
-        if let Some(close_at) = output.trim_end().rfind([')', ']', '}']) {
-            let before_close = output[..close_at].trim_end();
-            if before_close.ends_with(|ch: char| ch.is_alphabetic()) {
-                let script = trimmed
-                    .chars()
-                    .map(|ch| match ch {
-                        '0' => '₀',
-                        '1' => '₁',
-                        '2' => '₂',
-                        '3' => '₃',
-                        '4' => '₄',
-                        '5' => '₅',
-                        '6' => '₆',
-                        '7' => '₇',
-                        '8' => '₈',
-                        '9' => '₉',
-                        other => other,
-                    })
-                    .collect::<String>();
-                let close_and_after = &output[close_at..];
-                *output = format!("{before_close}{script}{close_and_after}");
-                return;
-            }
-        }
-    }
-    if !output.is_empty() {
-        output.push(' ');
-    }
-    output.push_str(trimmed);
-}
-
 fn legacy_column_positions(
     page_rows: &[&StructTableRow],
     mcid_to_items: &HashMap<i64, Vec<usize>>,
@@ -295,7 +180,10 @@ fn align_struct_rows(
         let mut row_cells = vec![String::new(); col_positions.len()];
         for (cell, &col_idx) in present_cells.iter().zip(assignments.iter()) {
             if !cell.text.is_empty() {
-                append_struct_cell_text(&mut row_cells[col_idx], &cell.text);
+                if !row_cells[col_idx].is_empty() {
+                    row_cells[col_idx].push(' ');
+                }
+                row_cells[col_idx].push_str(&cell.text);
             }
             all_item_indices.extend(cell.item_indices.iter().copied());
         }
@@ -599,12 +487,11 @@ pub fn detect_tables_from_struct_tree(
                     });
                 }
 
-                // Tagged cells must use the same geometry-aware join as
-                // heuristic tables. A plain space join separates PDF
-                // subscript runs from their parent formula (for example CH4)
-                // and can place the digit after a closing delimiter.
-                let ordered_items = cell_items.iter().map(|(_, item)| *item).collect::<Vec<_>>();
-                let text = super::grid::join_cell_items(&ordered_items);
+                let text: String = cell_items
+                    .iter()
+                    .map(|(_, item)| item.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
 
                 let item_indices = cell_items.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
                 let x = cell_items.iter().map(|(_, item)| item.x).reduce(f32::min);
@@ -619,8 +506,6 @@ pub fn detect_tables_from_struct_tree(
             }
             raw_rows.push(row_cells);
         }
-
-        rehome_formula_suffix_items(&mut raw_rows, items);
 
         // Reject if too few cells matched (stale structure tree)
         let coverage = if total_cells > 0 {
@@ -709,7 +594,7 @@ mod tests {
             width: text.len() as f32 * 5.0,
             height: 10.0,
             font: "Test".to_string(),
-            font_resource: "Test".to_string(),
+            font_tag: String::new(),
             font_size: 10.0,
             page,
             is_bold: false,
@@ -718,7 +603,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid,
-            ..Default::default()
         }
     }
 
@@ -1288,16 +1172,5 @@ mod tests {
         assert_eq!(table.cells[0][0], "Date");
         assert_eq!(table.cells[0][4], "Amount");
         assert_eq!(table.cells[0][5], "");
-    }
-
-    #[test]
-    fn struct_cell_formula_suffix_joins_across_semantic_fragments() {
-        let mut text = "Methane (CH)".to_string();
-        append_struct_cell_text(&mut text, "4");
-        assert_eq!(text, "Methane (CH₄)");
-
-        let mut footnote = "Accuracy (1)".to_string();
-        append_struct_cell_text(&mut footnote, "2");
-        assert_eq!(footnote, "Accuracy (1) 2");
     }
 }

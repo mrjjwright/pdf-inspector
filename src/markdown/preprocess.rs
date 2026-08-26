@@ -242,7 +242,7 @@ mod tests {
             width: 100.0,
             height: font_size,
             font: "TestFont".to_string(),
-            font_resource: "TestFont".to_string(),
+            font_tag: String::new(),
             font_size,
             page: 1,
             is_bold: false,
@@ -251,7 +251,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid,
-            ..Default::default()
         }
     }
 

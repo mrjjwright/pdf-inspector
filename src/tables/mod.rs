@@ -293,7 +293,7 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             y: item.y,
             height: item.height,
             font: item.font.clone(),
-            font_resource: item.font_resource.clone(),
+            font_tag: item.font_tag.clone(),
             font_size: item.font_size,
             page: item.page,
             is_bold: item.is_bold,
@@ -302,8 +302,6 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             is_strikeout: item.is_strikeout,
             item_type: item.item_type.clone(),
             mcid: item.mcid,
-            color: item.color,
-            source_locators: item.source_locators.clone(),
         });
     }
 
@@ -318,7 +316,7 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             y: item.y,
             height: item.height,
             font: item.font.clone(),
-            font_resource: item.font_resource.clone(),
+            font_tag: item.font_tag.clone(),
             font_size: item.font_size,
             page: item.page,
             is_bold: item.is_bold,
@@ -327,8 +325,6 @@ fn split_merged_numbers(item: &TextItem, col_boundaries: &[f32]) -> Vec<TextItem
             is_strikeout: item.is_strikeout,
             item_type: item.item_type.clone(),
             mcid: item.mcid,
-            color: item.color,
-            source_locators: item.source_locators.clone(),
         });
     }
 
@@ -1497,7 +1493,7 @@ mod tests {
             width: 10.0,
             height: font_size,
             font: "F1".into(),
-            font_resource: "F1".into(),
+            font_tag: String::new(),
             font_size,
             page: 1,
             is_bold: false,
@@ -1506,7 +1502,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -1518,7 +1513,7 @@ mod tests {
             width,
             height: font_size,
             font: "F1".into(),
-            font_resource: "F1".into(),
+            font_tag: String::new(),
             font_size,
             page: 1,
             is_bold: false,
@@ -1527,7 +1522,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 

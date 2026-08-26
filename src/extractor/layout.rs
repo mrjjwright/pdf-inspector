@@ -23,19 +23,10 @@ pub(crate) fn detect_columns(
     page: u32,
     page_has_table: bool,
 ) -> Vec<ColumnRegion> {
-    detect_columns_with_minimum(items, page, page_has_table, 10, 20, 8.0)
-}
-
-fn detect_columns_with_minimum(
-    items: &[TextItem],
-    page: u32,
-    page_has_table: bool,
-    min_items_per_column: usize,
-    min_page_items: usize,
-    min_gutter_width: f32,
-) -> Vec<ColumnRegion> {
     const BIN_WIDTH: f32 = 2.0;
+    const MIN_GUTTER_WIDTH: f32 = 8.0;
     const MIN_VERTICAL_SPAN_RATIO: f32 = 0.30;
+    const MIN_ITEMS_PER_COLUMN: usize = 10;
     const NOISE_FRACTION: f32 = 0.15;
 
     // Get items for this page. Strip Image placeholders — an image's left edge
@@ -157,7 +148,7 @@ fn detect_columns_with_minimum(
         return vec![ColumnRegion { x_min, x_max }];
     }
 
-    if page_items.len() < min_page_items {
+    if page_items.len() < 20 {
         return vec![ColumnRegion { x_min, x_max }];
     }
 
@@ -220,8 +211,8 @@ fn detect_columns_with_minimum(
     let valleys: Vec<(usize, usize)> = valleys
         .into_iter()
         .filter(|&(start, end)| {
-            let width_pts = (end - start) as f32 * BIN_WIDTH;
-            if width_pts < min_gutter_width {
+            let width_pts = (end - start) as f32 * bin_width;
+            if width_pts < MIN_GUTTER_WIDTH {
                 return false;
             }
             // Valley center must not be within 5% of page edges
@@ -262,7 +253,7 @@ fn detect_columns_with_minimum(
                 x_min,
                 bin_width,
                 x_max,
-                min_items_per_column,
+                MIN_ITEMS_PER_COLUMN,
                 MIN_VERTICAL_SPAN_RATIO,
                 page,
                 true, // center-based assignment for relative valleys
@@ -308,7 +299,7 @@ fn detect_columns_with_minimum(
         x_min,
         bin_width,
         x_max,
-        min_items_per_column,
+        MIN_ITEMS_PER_COLUMN,
         MIN_VERTICAL_SPAN_RATIO,
         page,
         true, // center-based assignment
@@ -322,7 +313,7 @@ fn detect_columns_with_minimum(
         x_min,
         bin_width,
         x_max,
-        min_items_per_column,
+        MIN_ITEMS_PER_COLUMN,
         MIN_VERTICAL_SPAN_RATIO,
         page,
         false, // edge-based fallback
@@ -2075,160 +2066,6 @@ pub fn group_into_lines_preserving_all_text(items: Vec<TextItem>) -> Vec<TextLin
     )
 }
 
-/// Group text into independent reading flows for paragraph inference.
-///
-/// Normal line output may interleave aligned rows from separate columns when
-/// the page looks tabular. That is useful for tables, but it joins unrelated
-/// prose columns into one paragraph. Paragraphs therefore keep each detected
-/// column as its own flow. Full-width titles and footers form another flow.
-pub(crate) fn group_into_paragraph_flows_preserving_all_text(
-    items: Vec<TextItem>,
-) -> Vec<Vec<TextLine>> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-
-    let mut pages: Vec<u32> = items.iter().map(|item| item.page).collect();
-    pages.sort_unstable();
-    pages.dedup();
-    let mut result = Vec::new();
-
-    for page in pages {
-        let page_items: Vec<TextItem> = items
-            .iter()
-            .filter(|item| item.page == page)
-            .cloned()
-            .collect();
-        for band in split_paragraph_bands(page_items) {
-            result.extend(paragraph_flows_for_band(band, page));
-        }
-    }
-
-    result
-}
-
-fn split_paragraph_bands(mut items: Vec<TextItem>) -> Vec<Vec<TextItem>> {
-    items.sort_by(|left, right| right.y.total_cmp(&left.y));
-    let mut line_ys: Vec<f32> = Vec::new();
-    for item in &items {
-        if line_ys
-            .last()
-            .is_none_or(|previous| (previous - item.y).abs() > 3.0)
-        {
-            line_ys.push(item.y);
-        }
-    }
-    let split_ys: Vec<f32> = line_ys
-        .windows(2)
-        .filter(|pair| pair[0] - pair[1] >= 24.0)
-        .map(|pair| (pair[0] + pair[1]) / 2.0)
-        .collect();
-    if split_ys.is_empty() {
-        return vec![items];
-    }
-
-    let mut bands = vec![Vec::new(); split_ys.len() + 1];
-    for item in items {
-        let band = split_ys.iter().take_while(|split| item.y < **split).count();
-        bands[band].push(item);
-    }
-    bands.into_iter().filter(|band| !band.is_empty()).collect()
-}
-
-fn paragraph_flows_for_band(page_items: Vec<TextItem>, page: u32) -> Vec<Vec<TextLine>> {
-    let columns = detect_columns_with_minimum(&page_items, page, false, 3, 6, 6.0);
-    // A hanging list creates several strong left edges: bullet, first-line
-    // text, and wrapped-line text. Those are indents within one reading
-    // flow, not page columns. When repeated bullets share one x position
-    // and the list text spans most of the page text width, preserve normal
-    // top-to-bottom line order for paragraph inference.
-    let columns = if columns.len() > 1
-        && page_items
-            .iter()
-            .filter(|item| matches!(item.text.trim(), "•" | "●" | "▪"))
-            .count()
-            >= 2
-    {
-        let left = page_items
-            .iter()
-            .map(|item| item.x)
-            .fold(f32::MAX, f32::min);
-        let right = page_items
-            .iter()
-            .map(|item| item.x + effective_width(item))
-            .fold(f32::MIN, f32::max);
-        let page_text_width = right - left;
-        let wide_list_lines = page_items.iter().filter(|item| {
-            !matches!(item.text.trim(), "•" | "●" | "▪")
-                && effective_width(item) >= page_text_width * 0.55
-        });
-        if wide_list_lines.count() >= 2 {
-            vec![ColumnRegion {
-                x_min: left,
-                x_max: right,
-            }]
-        } else {
-            columns
-        }
-    } else {
-        columns
-    };
-    if columns.len() <= 1 {
-        return vec![group_single_column(page_items, 0.10)];
-    }
-
-    let mut spanning_items = Vec::new();
-    let mut column_items = Vec::new();
-    for item in page_items {
-        if spans_multiple_columns(&item, &columns) {
-            spanning_items.push(item);
-        } else {
-            column_items.push(item);
-        }
-    }
-
-    let mut flow_items: Vec<Vec<TextItem>> = Vec::new();
-    if !spanning_items.is_empty() {
-        flow_items.push(spanning_items);
-    }
-    let mut column_buckets: Vec<Vec<TextItem>> = vec![Vec::new(); columns.len()];
-    for item in column_items {
-        let item_left = item.x;
-        let item_right = item.x + effective_width(&item);
-        let mut best_column = 0;
-        let mut best_overlap = f32::NEG_INFINITY;
-        for (column_index, column) in columns.iter().enumerate() {
-            let overlap = (item_right.min(column.x_max) - item_left.max(column.x_min)).max(0.0);
-            if overlap > best_overlap {
-                best_overlap = overlap;
-                best_column = column_index;
-            }
-        }
-        column_buckets[best_column].push(item);
-    }
-    flow_items.extend(
-        column_buckets
-            .into_iter()
-            .filter(|bucket| !bucket.is_empty()),
-    );
-
-    flow_items.sort_by(|left, right| {
-        let left_top = left.iter().map(|item| item.y).fold(f32::MIN, f32::max);
-        let right_top = right.iter().map(|item| item.y).fold(f32::MIN, f32::max);
-        let left_x = left.iter().map(|item| item.x).fold(f32::MAX, f32::min);
-        let right_x = right.iter().map(|item| item.x).fold(f32::MAX, f32::min);
-        if (left_top - right_top).abs() <= 10.0 {
-            left_x.total_cmp(&right_x)
-        } else {
-            right_top.total_cmp(&left_top)
-        }
-    });
-    flow_items
-        .into_iter()
-        .map(|flow| group_single_column(flow, 0.10))
-        .collect()
-}
-
 /// Group text items into lines, using pre-computed per-page adaptive thresholds
 /// from Canva-style letter-spacing detection. Falls back to computing the
 /// threshold from item gaps when no pre-computed value is available.
@@ -3227,7 +3064,7 @@ mod tests {
             height: 12.0,
             font_size: 12.0,
             font: String::new(),
-            font_resource: String::new(),
+            font_tag: String::new(),
             page,
             is_bold: false,
             is_italic: false,
@@ -3235,7 +3072,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -3976,7 +3812,7 @@ mod tests {
                     height: 12.0,
                     font_size: 12.0,
                     font: String::new(),
-                    font_resource: String::new(),
+                    font_tag: String::new(),
                     page,
                     is_bold: false,
                     is_italic: false,
@@ -3984,7 +3820,6 @@ mod tests {
                     is_strikeout: false,
                     item_type: ItemType::Text,
                     mcid: None,
-                    ..Default::default()
                 });
             }
             y -= 14.0;
@@ -4047,43 +3882,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn paragraph_flows_keep_wide_hanging_bullets_in_reading_order() {
-        let item = |text: &str, x: f32, y: f32, width: f32| TextItem {
-            text: text.to_string(),
-            x,
-            y,
-            width,
-            height: 12.0,
-            font_size: 12.0,
-            page: 1,
-            ..Default::default()
-        };
-        let items = vec![
-            item("•", 88.8, 512.5, 5.5),
-            item("Either ", 106.8, 512.5, 29.3),
-            item("conducted directly via a connecting cable to a dedicated central measurement unit", 136.0, 512.5, 391.1),
-            item("(as with the OLC 100 explosimeter) that operates on the principle of the Wheatstone", 106.8, 497.2, 421.0),
-            item("bridge. Such a measurement unit is available in the TELEDYNE OLDHAM SIMTRONICS", 106.8, 481.8, 417.7),
-            item("range.", 106.8, 466.3, 31.1),
-            item("•", 88.8, 450.7, 5.5),
-            item("Or amplified, corrected for temperature, linearised, and converted to a 4-20 ma signal", 106.8, 450.7, 420.4),
-            item("(as for the OLCT 100) and conducted via a connecting cable to a centralized unit", 106.8, 435.4, 422.6),
-            item("(measurement unit or industrial automation system).", 106.8, 419.9, 241.2),
-        ];
-
-        let flows = group_into_paragraph_flows_preserving_all_text(items);
-        let text = flows
-            .iter()
-            .flatten()
-            .map(TextLine::text)
-            .collect::<Vec<_>>();
-
-        assert_eq!(flows.len(), 1, "hanging indents are one reading flow");
-        assert_eq!(text[0], "• Either conducted directly via a connecting cable to a dedicated central measurement unit");
-        assert_eq!(text[4], "• Or amplified, corrected for temperature, linearised, and converted to a 4-20 ma signal");
     }
 
     #[test]

@@ -36,7 +36,6 @@ pub mod detector;
 pub mod extractor;
 pub mod glyph_names;
 pub mod markdown;
-mod native_evidence;
 pub mod process_mode;
 pub mod structure_tree;
 pub mod tables;
@@ -59,12 +58,7 @@ pub use markdown::{
     to_markdown_from_items_with_rects_and_page_count, MarkdownOptions, MarkdownProfile,
 };
 pub use process_mode::ProcessMode;
-pub use types::{
-    LayoutComplexity, PdfAnnotation, PdfAttachment, PdfEvidenceLink, PdfFormField, PdfImage,
-    PdfLine, PdfMetadataEntry, PdfObjectRef, PdfOutline, PdfPageLabel, PdfRect, PdfSourceLocator,
-    PdfStructureElement, Rgb, StructuredBlock, StructuredPage, StructuredPagesResult,
-    StructuredParagraph, StructuredTable, TextItem,
-};
+pub use types::{LayoutComplexity, PdfLine, PdfRect, TextItem};
 
 use lopdf::Document;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -419,8 +413,6 @@ pub struct PageMarkdown {
     pub page: u32,
     /// Formatted markdown for this page.
     pub markdown: String,
-    /// Plain semantic blocks from the same layout pass that rendered `markdown`.
-    pub blocks: Vec<StructuredBlock>,
     /// `true` when text on this page is unreliable (GID-encoded fonts,
     /// encoding issues, garbage text, or empty extraction).
     pub needs_ocr: bool,
@@ -445,95 +437,12 @@ pub struct PagesExtractionResult {
     pub is_complex: bool,
 }
 
-/// Pages that produced no visible text at all — nothing but image
-/// placeholders, or nothing.
-///
-/// Such a page is either a bare scan or a scan that already carries its OCR
-/// result as an invisible (Tr 3) text layer. Only a second extraction can
-/// tell the two apart, so this names the candidates for one.
-fn pages_without_visible_text(items: &[TextItem], page_count: u32) -> HashSet<u32> {
-    let with_text: HashSet<u32> = items
-        .iter()
-        .filter(|item| {
-            matches!(item.item_type, types::ItemType::Text) && !item.text.trim().is_empty()
-        })
-        .map(|item| item.page)
-        .collect();
-    (1..=page_count)
-        .filter(|page| !with_text.contains(page))
-        .collect()
-}
-
-/// Replace the items of pages that yielded no visible text with the result of
-/// an invisible-inclusive extraction, and report which pages that recovered
-/// text for.
-///
-/// The recovered layer is the file's own OCR output. It is real text drawn by
-/// the producer, not a guess, so it belongs in the extraction; a page it
-/// cannot recover keeps exactly the items it already had.
-fn recover_invisible_text_layer(
-    doc: &Document,
-    font_cmaps: &FontCMaps,
-    page_count: u32,
-    items: &mut Vec<TextItem>,
-    page_thresholds: &mut HashMap<u32, f32>,
-    gid_pages: &mut HashSet<u32>,
-    raw: bool,
-) -> HashSet<u32> {
-    let candidates = pages_without_visible_text(items, page_count);
-    if candidates.is_empty() {
-        return HashSet::new();
-    }
-
-    let extraction = if raw {
-        extractor::extract_positioned_text_include_invisible_for_pages_raw(
-            doc,
-            font_cmaps,
-            &candidates,
-        )
-    } else {
-        extractor::extract_positioned_text_include_invisible_for_pages(doc, font_cmaps, &candidates)
-    };
-    let Ok(((invisible_items, _, _), invisible_thresholds, invisible_gid_pages)) = extraction
-    else {
-        return HashSet::new();
-    };
-
-    let recovered = candidates
-        .iter()
-        .copied()
-        .filter(|page| {
-            invisible_items.iter().any(|item| {
-                item.page == *page
-                    && matches!(item.item_type, types::ItemType::Text)
-                    && !item.text.trim().is_empty()
-            })
-        })
-        .collect::<HashSet<u32>>();
-    if recovered.is_empty() {
-        return recovered;
-    }
-
-    items.retain(|item| !recovered.contains(&item.page));
-    items.extend(
-        invisible_items
-            .into_iter()
-            .filter(|item| recovered.contains(&item.page)),
-    );
-    // Per-page order is preserved by a stable sort; document order is what the
-    // markdown and structured-page partitioners read next.
-    items.sort_by_key(|item| item.page);
-    for (page, threshold) in invisible_thresholds {
-        if recovered.contains(&page) {
-            page_thresholds.insert(page, threshold);
-        }
-    }
-    gid_pages.extend(
-        invisible_gid_pages
-            .into_iter()
-            .filter(|page| recovered.contains(page)),
-    );
-    recovered
+pub(crate) struct InternalPagesExtraction {
+    pub(crate) result: PagesExtractionResult,
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    pub(crate) page_count: u32,
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    pub(crate) supplemental_ocr_regions: BTreeMap<u32, Vec<PdfRect>>,
 }
 
 /// Extract formatted markdown for pages of a PDF, with layout
@@ -607,7 +516,7 @@ fn extract_pages_markdown_mem_impl(
             .filter_map(|page| page.checked_add(1))
             .collect()
     });
-    let ((mut all_items, all_rects, all_lines), mut page_thresholds, mut gid_pages) =
+    let ((all_items, all_rects, all_lines), page_thresholds, gid_pages) =
         if let Some(required_pages) = required_pages.as_ref() {
             extractor::extract_positioned_text_for_document_analysis(
                 &doc,
@@ -617,15 +526,6 @@ fn extract_pages_markdown_mem_impl(
         } else {
             extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?
         };
-    let recovered_invisible_pages = recover_invisible_text_layer(
-        &doc,
-        &font_cmaps,
-        page_count,
-        &mut all_items,
-        &mut page_thresholds,
-        &mut gid_pages,
-        false,
-    );
     let text_quality = analyze_text_quality(&all_items);
 
     // Resolve page numbers with full-document context before partitioning.
@@ -644,19 +544,6 @@ fn extract_pages_markdown_mem_impl(
         &all_lines,
         &chart_regions,
     );
-
-    // Every Markdown surface uses the same structural and drawing evidence.
-    // Per-page extraction partitions the document evidence; it does not run a
-    // reduced layout mode.
-    let page_ids = doc.get_pages();
-    let (struct_roles, struct_tables) = structure_tree::StructTree::from_doc(&doc)
-        .map(|tree| {
-            (
-                tree.mcid_to_roles(&page_ids),
-                tree.extract_tables(&page_ids),
-            )
-        })
-        .unwrap_or_default();
 
     // Compute font stats from full document (cross-page consistency).
     let font_stats = markdown::analysis::calculate_font_stats_from_items(&filtered_items);
@@ -690,7 +577,6 @@ fn extract_pages_markdown_mem_impl(
             results.push(PageMarkdown {
                 page: page_0idx,
                 markdown: String::new(),
-                blocks: Vec::new(),
                 needs_ocr: true,
                 ocr_reason: None,
             });
@@ -713,11 +599,6 @@ fn extract_pages_markdown_mem_impl(
         let page_rects: Vec<PdfRect> = all_rects
             .iter()
             .filter(|r| r.page == page_1idx)
-            .cloned()
-            .collect();
-        let page_lines: Vec<PdfLine> = all_lines
-            .iter()
-            .filter(|line| line.page == page_1idx)
             .cloned()
             .collect();
 
@@ -768,29 +649,25 @@ fn extract_pages_markdown_mem_impl(
             ..markdown_options.clone()
         };
 
-        let layout = if has_text_quality_issue {
-            None
+        let md = if has_text_quality_issue {
+            String::new()
         } else {
-            Some(markdown::layout_from_items_with_rects_and_lines(
+            markdown::to_markdown_from_items_with_rects_and_lines(
                 page_items,
                 options,
                 &page_rects,
                 &page_lines,
                 markdown::MarkdownDocumentContext {
                     page_thresholds: &page_thresholds,
-                    struct_roles: Some(&struct_roles),
-                    struct_tables: &struct_tables,
+                    struct_roles: None,
+                    struct_tables: &[],
                     page_count,
                     prefiltered_page_number_pages: Some(&removed_page_number_pages),
                     prefiltered_page_number_mask: Some(&page_number_removal_mask),
                     precomputed_chart_regions: Some(&chart_regions),
                 },
-            ))
+            )
         };
-        let md = layout
-            .as_ref()
-            .map(|value| value.markdown.clone())
-            .unwrap_or_default();
 
         let has_decoding_issue = has_text_quality_issue
             || (!md.is_empty() && (is_cid_garbage(&md) || detect_encoding_issues(&md)));
@@ -801,19 +678,10 @@ fn extract_pages_markdown_mem_impl(
                 OCR_REASON_SUSPECTED_GARBLED_TEXT,
             );
         }
-        // A raster page whose text came back only from its invisible layer is
-        // a scan that already carries its OCR result. Routing it to OCR would
-        // redo work the file has already done, and blanking its markdown would
-        // throw away the words the producer wrote. Pages with visible text over
-        // a scan are untouched by this: they are still routed to OCR.
-        let has_recovered_text_layer = recovered_invisible_pages.contains(&page_1idx)
-            && !md.trim().is_empty()
-            && !is_garbage_text(&md);
-
-        if has_template_image && !has_recovered_text_layer {
+        if has_template_image {
             add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_SCANNED);
         }
-        if has_vector_text && !has_recovered_text_layer {
+        if has_vector_text {
             add_ocr_reason(&mut ocr_reasons_by_page, page_1idx, OCR_REASON_VECTOR_TEXT);
         }
         let ocr_reason = page_ocr_reason(&ocr_reasons_by_page, page_1idx);
@@ -822,8 +690,8 @@ fn extract_pages_markdown_mem_impl(
             || md.trim().is_empty()
             || has_gid
             || is_garbage_text(&md)
-            || (has_template_image && !has_recovered_text_layer)
-            || (has_vector_text && !has_recovered_text_layer);
+            || has_template_image
+            || has_vector_text;
 
         if needs_ocr {
             pages_needing_ocr.push(page_1idx);
@@ -831,11 +699,14 @@ fn extract_pages_markdown_mem_impl(
 
         results.push(PageMarkdown {
             page: page_0idx,
-            markdown: if needs_ocr { String::new() } else { md },
-            blocks: if needs_ocr {
-                Vec::new()
+            // The public native extractor continues to suppress unreliable
+            // text. The OCR orchestrator retains clean partial text
+            // internally so it can compare/fuse it with OCR before deciding
+            // what is safe to return.
+            markdown: if needs_ocr && !preserve_ocr_candidates {
+                String::new()
             } else {
-                layout.map(|value| value.blocks).unwrap_or_default()
+                md
             },
             needs_ocr,
             ocr_reason,
@@ -858,583 +729,149 @@ fn extract_pages_markdown_mem_impl(
     })
 }
 
-/// Extract the native evidence used before Markdown rendering.
-///
-/// This is intentionally a lower-level contract: callers receive positioned
-/// source items, vector geometry, tagged-PDF roles, OCR findings, and detected
-/// table grids without parsing the Markdown representation back into shape.
-pub fn extract_structured_pages_mem(
-    buffer: &[u8],
-    pages: Option<&[u32]>,
-) -> Result<StructuredPagesResult, PdfError> {
-    validate_pdf_bytes(buffer)?;
-    let (doc, page_count) = load_document_from_mem(buffer)?;
-    let font_cmaps = FontCMaps::from_doc(&doc);
-    let ((mut raw_items, all_rects, all_lines), mut raw_thresholds, mut raw_gid_pages) =
-        extractor::extract_positioned_text_from_doc_raw(&doc, &font_cmaps, None)?;
-    recover_invisible_text_layer(
-        &doc,
-        &font_cmaps,
-        page_count,
-        &mut raw_items,
-        &mut raw_thresholds,
-        &mut raw_gid_pages,
-        true,
-    );
-    // The structured contract carries both layers. Segmentation consumes the
-    // exact semantic extraction used by Markdown, including the content-stream
-    // merge order and invisible-layer recovery. Native evidence consumers keep
-    // the untouched operands in `raw_items`.
-    let ((mut all_items, _, _), mut semantic_thresholds, mut semantic_gid_pages) =
-        extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
-    recover_invisible_text_layer(
-        &doc,
-        &font_cmaps,
-        page_count,
-        &mut all_items,
-        &mut semantic_thresholds,
-        &mut semantic_gid_pages,
-        false,
-    );
-    let markdown_result = extract_pages_markdown_mem(buffer, pages)?;
-    let page_ids = doc.get_pages();
-    let struct_tree = structure_tree::StructTree::from_doc(&doc);
-    let roles = struct_tree
-        .as_ref()
-        .map(|tree| tree.mcid_to_roles(&page_ids))
-        .unwrap_or_default();
-    let struct_tables = struct_tree
-        .as_ref()
-        .map(|tree| tree.extract_tables(&page_ids))
-        .unwrap_or_default();
+/// Image regions large enough to plausibly contain rasterized document
+/// structure such as a table. Logos, icons, and decorative rules remain below
+/// these physical-size gates. OCR still has to produce a valid table inside
+/// the region before any text is fused into a clean native page.
+#[cfg(any(test, all(feature = "ocr", not(target_arch = "wasm32"))))]
+fn supplemental_ocr_image_region(item: &TextItem) -> Option<PdfRect> {
+    const MIN_WIDTH_PT: f32 = 108.0;
+    const MIN_HEIGHT_PT: f32 = 72.0;
+    const MIN_AREA_PT2: f32 = 20_000.0;
 
-    let mut result = Vec::with_capacity(markdown_result.pages.len());
-    for page_result in markdown_result.pages {
-        let page_1idx = page_result.page + 1;
-        if page_1idx > page_count {
-            result.push(StructuredPage {
-                page: page_result.page,
-                page_xref: 0,
-                page_xref_generation: 0,
-                page_box: None,
-                media_box: None,
-                crop_box: None,
-                bleed_box: None,
-                trim_box: None,
-                art_box: None,
-                rotation: 0,
-                needs_ocr: page_result.needs_ocr,
-                ocr_reasons: page_result.ocr_reason.into_iter().collect(),
-                items: Vec::new(),
-                raw_items: Vec::new(),
-                rects: Vec::new(),
-                lines: Vec::new(),
-                images: Vec::new(),
-                annotations: Vec::new(),
-                tagged_roles: Vec::new(),
-                paragraphs: Vec::new(),
-                tables: Vec::new(),
-                blocks: Vec::new(),
-                evidence_links: Vec::new(),
-            });
-            continue;
-        }
-
-        let items: Vec<TextItem> = all_items
-            .iter()
-            .filter(|item| item.page == page_1idx)
-            .cloned()
-            .collect();
-        let page_raw_items: Vec<TextItem> = raw_items
-            .iter()
-            .filter(|item| item.page == page_1idx)
-            .cloned()
-            .collect();
-        let rects: Vec<PdfRect> = all_rects
-            .iter()
-            .filter(|rect| rect.page == page_1idx)
-            .cloned()
-            .collect();
-        let lines: Vec<PdfLine> = all_lines
-            .iter()
-            .filter(|line| line.page == page_1idx)
-            .cloned()
-            .collect();
-
-        // Mirror the semantic detector priority. This vertical slice exposes
-        // complete tables from one winning basis; interleaved prose/table
-        // blocks remain a later API extension.
-        let tagged = tables::detect_tables_from_struct_tree(&items, &struct_tables, page_1idx);
-        let (rect_detected, _) = tables::detect_tables_from_rects(&items, &rects, page_1idx);
-        let line_detected = tables::detect_tables_from_lines(&items, &lines, page_1idx);
-        let base_size =
-            markdown::analysis::calculate_font_stats_from_items(&items).most_common_size;
-        let heuristic = tables::detect_tables_with_page_width(
-            &items,
-            base_size,
-            false,
-            tables::content_width(&items),
-        );
-        let (basis, detected) = if !tagged.is_empty() {
-            ("tagged", tagged)
-        } else if !rect_detected.is_empty() {
-            ("rect", rect_detected)
-        } else if !line_detected.is_empty() {
-            ("line", line_detected)
-        } else {
-            ("heuristic", heuristic)
-        };
-        let tables: Vec<StructuredTable> = detected
-            .into_iter()
-            .filter(|table| table.kind == tables::TableKind::Data)
-            .filter(|table| structured_table_is_useful(table, basis))
-            .map(|table| StructuredTable {
-                basis: basis.to_string(),
-                columns: table.columns,
-                rows: table.rows,
-                cells: table.cells,
-                item_indices: table
-                    .item_indices
-                    .into_iter()
-                    .map(|index| index as u32)
-                    .collect(),
-            })
-            .collect();
-
-        let images = page_ids
-            .get(&page_1idx)
-            .map(|&id| extractor::extract_page_images(&doc, id, page_1idx))
-            .unwrap_or_default();
-        let annotations = page_ids
-            .get(&page_1idx)
-            .map(|&id| extractor::extract_page_annotations(&doc, id))
-            .unwrap_or_default();
-
-        let page_id = page_ids.get(&page_1idx).copied();
-        let box_for = |key: &[u8]| {
-            page_id
-                .and_then(|id| extractor::get_page_box_named(&doc, id, key))
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])
-        };
-        let media_box = box_for(b"MediaBox");
-        let crop_box = box_for(b"CropBox");
-        let bleed_box = box_for(b"BleedBox");
-        let trim_box = box_for(b"TrimBox");
-        let art_box = box_for(b"ArtBox");
-        let page_box = crop_box.or(media_box);
-        let rotation = page_id.map_or(0, |id| extractor::get_page_rotation(&doc, id));
-        let mut tagged_roles: Vec<(i64, String)> = roles
-            .get(&page_1idx)
-            .into_iter()
-            .flat_map(|page_roles| page_roles.iter())
-            .map(|(&mcid, role)| (mcid, format!("{role:?}")))
-            .collect();
-        tagged_roles.sort_by_key(|(mcid, _)| *mcid);
-        let table_item_indices: std::collections::HashSet<u32> = tables
-            .iter()
-            .flat_map(|table| table.item_indices.iter().copied())
-            .collect();
-        let paragraphs =
-            markdown::infer_structured_paragraphs_excluding(&items, &table_item_indices);
-
-        let mut evidence_links = Vec::new();
-        for (item_index, item) in items.iter().enumerate() {
-            for source in &item.source_locators {
-                let stream = source
-                    .content_stream
-                    .map(|object| format!("{}:{}", object.object, object.generation))
-                    .unwrap_or_else(|| "unknown".to_string());
-                let operand = source
-                    .operand_index
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "-".to_string());
-                evidence_links.push(PdfEvidenceLink {
-                    from: format!("interpreted:textItem:{item_index}"),
-                    to: format!(
-                        "native:page:{}:{}/stream:{stream}/operation:{}/operand:{operand}",
-                        source.page_object.object,
-                        source.page_object.generation,
-                        source.operation_index
-                    ),
-                    relation: "derivedFrom".to_string(),
-                });
-            }
-        }
-        for (table_index, table) in tables.iter().enumerate() {
-            for item_index in &table.item_indices {
-                evidence_links.push(PdfEvidenceLink {
-                    from: format!("derived:table:{table_index}"),
-                    to: format!("interpreted:textItem:{item_index}"),
-                    relation: "uses".to_string(),
-                });
-            }
-        }
-        for (paragraph_index, paragraph) in paragraphs.iter().enumerate() {
-            for item_index in &paragraph.item_indices {
-                evidence_links.push(PdfEvidenceLink {
-                    from: format!("derived:paragraph:{paragraph_index}"),
-                    to: format!("interpreted:textItem:{item_index}"),
-                    relation: "uses".to_string(),
-                });
-            }
-        }
-
-        result.push(StructuredPage {
-            page: page_result.page,
-            page_xref: page_ids.get(&page_1idx).map_or(0, |id| id.0),
-            page_xref_generation: page_ids.get(&page_1idx).map_or(0, |id| id.1),
-            page_box,
-            media_box,
-            crop_box,
-            bleed_box,
-            trim_box,
-            art_box,
-            rotation,
-            needs_ocr: page_result.needs_ocr,
-            ocr_reasons: page_result.ocr_reason.into_iter().collect(),
-            items,
-            raw_items: page_raw_items,
-            rects,
-            lines,
-            images,
-            annotations,
-            tagged_roles,
-            paragraphs,
-            tables,
-            blocks: page_result.blocks,
-            evidence_links,
-        });
+    if !matches!(item.item_type, types::ItemType::Image)
+        || !item.x.is_finite()
+        || !item.y.is_finite()
+        || !item.width.is_finite()
+        || !item.height.is_finite()
+    {
+        return None;
     }
-
-    let page_map: HashMap<lopdf::ObjectId, u32> = page_ids
-        .iter()
-        .map(|(&page, &object)| (object, page))
-        .collect();
-    let (_, form_fields) = extractor::extract_form_fields_with_evidence(&doc, &page_map);
-    let structure_elements = structure_tree::extract_structure_evidence(&doc);
-    let metadata = native_evidence::metadata(&doc);
-    let outlines = native_evidence::outlines(&doc);
-    let page_labels = native_evidence::page_labels(&doc);
-    let attachments = native_evidence::attachments(&doc);
-    Ok(StructuredPagesResult {
-        schema_version: "pdf-inspector.structured.v6".to_string(),
-        capabilities: vec![
-            "native_page_identity",
-            "native_text_provenance",
-            "raw_text_operands",
-            "text_graphics_state",
-            "nested_form_text_provenance",
-            "tagged_roles",
-            "structure_element_identity",
-            "image_xobject_identity",
-            "image_resource_path",
-            "inline_image_locator",
-            "annotations",
-            "acroform_field_identity",
-            "document_metadata",
-            "outlines",
-            "page_labels",
-            "embedded_files",
-            "evidence_links",
-            "inferred_paragraphs",
-            "canonical_layout_blocks",
-            "semantic_text_items",
-            "raw_text_items",
-            "read_only",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        form_fields,
-        structure_elements,
-        metadata,
-        outlines,
-        page_labels,
-        attachments,
-        pages: result,
-    })
+    let x = item.x.min(item.x + item.width);
+    let y = item.y.min(item.y + item.height);
+    let width = item.width.abs();
+    let height = item.height.abs();
+    (width >= MIN_WIDTH_PT && height >= MIN_HEIGHT_PT && width * height >= MIN_AREA_PT2).then_some(
+        PdfRect {
+            x,
+            y,
+            width,
+            height,
+            page: item.page,
+        },
+    )
 }
 
-fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
-    if markdown::is_parallel_prose_table(table) {
-        return false;
-    }
-    let cell_count = table.rows.len() * table.columns.len();
-    if cell_count == 0 {
-        return false;
-    }
-    let filled: Vec<&str> = table
-        .cells
-        .iter()
-        .flatten()
-        .map(|cell| cell.trim())
-        .filter(|cell| !cell.is_empty())
-        .collect();
-    if filled.is_empty() {
-        return false;
-    }
-    let fill_ratio = filled.len() as f32 / cell_count as f32;
-    let average_length = filled
-        .iter()
-        .map(|cell| cell.chars().count())
-        .sum::<usize>() as f32
-        / filled.len() as f32;
-    let maximum_length = filled
-        .iter()
-        .map(|cell| cell.chars().count())
-        .max()
-        .unwrap_or(0);
-    let numeric_cells = filled
-        .iter()
-        .filter(|cell| {
-            let token = cell.trim().trim_matches(|character: char| {
-                matches!(character, '$' | '%' | ',' | '.' | '-' | '+' | '(' | ')')
-            });
-            !token.is_empty() && token.chars().all(|character| character.is_ascii_digit())
-        })
-        .count();
-    let alphabetic_cells = filled
-        .iter()
-        .filter(|cell| cell.chars().any(|character| character.is_alphabetic()))
-        .count();
-    let occupied_columns = (0..table.columns.len())
-        .filter(|column| {
-            table
-                .cells
-                .iter()
-                .any(|row| row.get(*column).is_some_and(|cell| !cell.trim().is_empty()))
-        })
-        .count();
-
-    // Rectangles used for page decoration can enclose several independent
-    // prose columns. The resulting sparse grid has paragraph-sized cells,
-    // unlike a data table whose cells remain compact and regularly occupied.
-    let sparse_long_prose = table.columns.len() >= 3
-        && fill_ratio <= 0.55
-        && average_length > 55.0
-        && maximum_length >= 200;
-    // A grid with only one occupied column has no cell relationship to
-    // preserve. Treating it as a table suppresses the paragraph layout and
-    // turns one prose flow into a giant cell.
-    let single_occupied_column = table.columns.len() >= 2 && occupied_columns <= 1;
-    let decorative_rect_grid = basis == "rect"
-        && table.columns.len() >= 5
-        && table.rows.len() >= 5
-        && fill_ratio < 0.65
-        && average_length > 25.0
-        && maximum_length > 120;
-    let sparse_rect_layout =
-        basis == "rect" && table.columns.len() >= 4 && fill_ratio < 0.4 && average_length > 25.0;
-    let small_rect_text_layout = basis == "rect"
-        && table.columns.len() <= 3
-        && table.rows.len() <= 5
-        && numeric_cells == 0
-        && filled.iter().any(|cell| {
-            cell.contains(':')
-                || cell.contains('•')
-                || cell.contains("http://")
-                || cell.contains("https://")
-        });
-    let small_heuristic_text_grid = basis == "heuristic"
-        && table.columns.len() <= 3
-        && table.rows.len() <= 2
-        && numeric_cells == 0
-        && alphabetic_cells == filled.len();
-    let sparse_wide_heuristic_prose = basis == "heuristic"
-        && table.columns.len() >= 4
-        && fill_ratio <= 0.6
-        && alphabetic_cells * 2 >= filled.len();
-    let sparse_heuristic_prose_layout = basis == "heuristic"
-        && (2..=3).contains(&table.columns.len())
-        && table.rows.len() >= 4
-        && fill_ratio <= 0.65
-        && average_length >= 20.0
-        && numeric_cells <= 2
-        && alphabetic_cells * 4 >= filled.len() * 3;
-    !(single_occupied_column
-        || sparse_long_prose
-        || decorative_rect_grid
-        || sparse_rect_layout
-        || small_rect_text_layout
-        || small_heuristic_text_grid
-        || sparse_wide_heuristic_prose
-        || sparse_heuristic_prose_layout)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HeaderFooterItemKey {
+    page: u32,
+    x: u32,
+    y: u32,
+    text: String,
 }
 
-#[cfg(test)]
-mod structured_table_tests {
+impl From<&TextItem> for HeaderFooterItemKey {
+    fn from(item: &TextItem) -> Self {
+        Self {
+            page: item.page,
+            x: item.x.to_bits(),
+            y: item.y.to_bits(),
+            text: item.text.clone(),
+        }
+    }
+}
+
+fn repeated_header_footer_item_keys(
+    items: &[TextItem],
+    page_thresholds: &HashMap<u32, f32>,
+    chart_regions: &HashMap<u32, Vec<(f32, f32, f32, f32)>>,
+    page_count: u32,
+) -> HashSet<HeaderFooterItemKey> {
+    let candidates = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.item_type,
+                types::ItemType::Text | types::ItemType::FormField
+            )
+        })
+        .cloned()
+        .collect();
+    let lines = extractor::group_prefiltered_items_into_lines_with_thresholds_and_charts(
+        candidates,
+        page_thresholds,
+        &HashSet::new(),
+        chart_regions,
+    );
+    let all_items: HashSet<_> = lines
+        .iter()
+        .flat_map(|line| line.items.iter().map(HeaderFooterItemKey::from))
+        .collect();
+    let kept = markdown::strip_repeated_header_footer_lines(lines, page_count);
+    let kept_items: HashSet<_> = kept
+        .iter()
+        .flat_map(|line| line.items.iter().map(HeaderFooterItemKey::from))
+        .collect();
+    all_items.difference(&kept_items).cloned().collect()
+}
+
+#[cfg(all(test, feature = "ocr", not(target_arch = "wasm32")))]
+mod ocr_header_footer_tests {
     use super::*;
 
-    #[test]
-    fn structured_api_rejects_sparse_rect_grid_of_long_prose() {
-        let long = "This is ordinary manual prose that continues across several visual lines and does not form a data cell. ".repeat(4);
-        let cells = vec![
-            vec![long.clone(), String::new(), long.clone(), String::new()],
-            vec![String::new(), long.clone(), String::new(), long.clone()],
-            vec![long.clone(), String::new(), long, String::new()],
-        ];
-        let table = tables::Table::new(
-            vec![40.0, 180.0, 320.0, 460.0],
-            vec![700.0, 680.0, 660.0],
-            cells,
-            (0..6).collect(),
-        );
-
-        assert!(!structured_table_is_useful(&table, "rect"));
+    fn item(page: u32, text: &str, y: f32) -> TextItem {
+        TextItem {
+            text: text.to_string(),
+            x: 10.0,
+            y,
+            width: 120.0,
+            height: 10.0,
+            font: "Test".to_string(),
+            font_tag: String::new(),
+            font_size: 10.0,
+            page,
+            is_bold: false,
+            is_italic: false,
+            is_underline: false,
+            is_strikeout: false,
+            item_type: types::ItemType::Text,
+            mcid: None,
+        }
     }
 
     #[test]
-    fn structured_api_keeps_dense_real_data_table() {
-        let table = tables::Table::new(
-            vec![40.0, 180.0, 320.0, 460.0],
-            vec![700.0, 680.0, 660.0],
-            vec![
-                vec!["Gas", "Range", "Accuracy", "Temperature"],
-                vec!["Methane", "0-100%", "1%", "-40 to 70 C"],
-                vec!["Oxygen", "0-30%", "0.1%", "-20 to 50 C"],
-            ]
-            .into_iter()
-            .map(|row| row.into_iter().map(str::to_string).collect())
-            .collect(),
-            (0..12).collect(),
-        );
+    fn local_pipeline_prefilters_document_wide_repeated_headers() {
+        let mut items = Vec::new();
+        let mut thresholds = HashMap::new();
+        for page in 1..=3 {
+            items.push(item(page, "Repeated report header", 800.0));
+            for line in 0..12 {
+                items.push(item(
+                    page,
+                    &format!("Page {page} paragraph {line} unique content"),
+                    700.0 - line as f32 * 40.0,
+                ));
+            }
+            thresholds.insert(page, 0.1);
+        }
 
-        assert!(structured_table_is_useful(&table, "tagged"));
-    }
-
-    #[test]
-    fn structured_api_rejects_tagged_grid_with_one_occupied_column() {
-        let table = tables::Table::new(
-            vec![40.0, 300.0],
-            vec![700.0, 680.0, 660.0],
-            vec![
-                vec!["First paragraph", ""],
-                vec!["Second paragraph", ""],
-                vec!["Third paragraph", ""],
-            ]
-            .into_iter()
-            .map(|row| row.into_iter().map(str::to_string).collect())
-            .collect(),
-            (0..3).collect(),
-        );
-
-        assert!(!structured_table_is_useful(&table, "tagged"));
-    }
-
-    #[test]
-    fn structured_api_rejects_parallel_multiline_prose_with_uneven_columns() {
-        let cells = vec![
-            vec![
-                "Notre double héritage, alliant l'élégance",
-                "Nous accélérons notre transition",
-                "Cette approche est guidée par notre",
-            ],
-            vec![
-                "française au pragmatisme néerlandais,",
-                "vers une aviation plus durable grâce",
-                "mission de préserver l'authenticité tout",
-            ],
-            vec![
-                "sous-tend un réseau performant reliant",
-                "au renouvellement de notre flotte, à",
-                "en bâtissant un groupe aérien résilient,",
-            ],
-            vec![
-                "l'Europe au reste du Monde. Notre taille",
-                "l'investissement dans les carburants",
-                "inclusif et tourné vers l'avenir.",
-            ],
-            vec![
-                "et notre agilité nous permettent de nous",
-                "d’aviation durable et à des pratiques",
-                "",
-            ],
-            vec![
-                "positionner en tant que leader sur un",
-                "responsables, réduisant ainsi notre",
-                "",
-            ],
-            vec![
-                "marché dynamique et concurrentiel,",
-                "impact environnemental tout en",
-                "",
-            ],
-            vec![
-                "guidés par notre mission de connecter",
-                "créant de la valeur à long terme.",
-                "",
-            ],
-            vec!["le monde de manière responsable", "", ""],
-            vec!["et rentable.", "", ""],
-        ]
-        .into_iter()
-        .map(|row| row.into_iter().map(str::to_string).collect())
-        .collect();
-        let table = tables::Table::new(
-            vec![42.0, 216.0, 389.0],
-            (0..10).map(|row| 570.0 - row as f32 * 11.2).collect(),
-            cells,
-            (0..22).collect(),
-        );
-
-        assert!(!structured_table_is_useful(&table, "heuristic"));
-    }
-
-    #[test]
-    fn structured_api_rejects_sparse_infographic_prose_grid() {
-        let table = tables::Table::new(
-            vec![46.0, 251.0, 420.0],
-            (0..8).map(|row| 693.0 - row as f32 * 11.2).collect(),
-            vec![
-                vec!["", "36.4%", "#1"],
-                vec!["promoting open communication,", "", ""],
-                vec![
-                    "supporting diversity and inclusion",
-                    "women in the GEC",
-                    "employer brand in the",
-                ],
-                vec![
-                    "programs and continually developing",
-                    "",
-                    "transport sector",
-                ],
-                vec!["employee skills to ensure professionalism", "", ""],
-                vec!["and employability.", "", ""],
-                vec![
-                    "Find out more in section 1.2.2",
-                    "women in top 10% of ground staff",
-                    "",
-                ],
-                vec!["", "managerial positions", ""],
-            ]
-            .into_iter()
-            .map(|row| row.into_iter().map(str::to_string).collect())
-            .collect(),
-            (0..12).collect(),
-        );
-
-        assert!(!structured_table_is_useful(&table, "heuristic"));
-    }
-
-    #[test]
-    fn structured_api_rejects_two_column_split_heading_grid() {
-        let table = tables::Table::new(
-            vec![45.0, 304.0],
-            vec![214.5, 203.7],
-            vec![
-                vec![
-                    "Air France-KLM refreshes its low-cost",
-                    "Air France-KLM celebrates 20 years",
-                ],
-                vec!["arm Transavia", "Flying Blue loyalty program"],
-            ]
-            .into_iter()
-            .map(|row| row.into_iter().map(str::to_string).collect())
-            .collect(),
-            (0..4).collect(),
-        );
-
-        assert!(!structured_table_is_useful(&table, "heuristic"));
+        let removed = repeated_header_footer_item_keys(&items, &thresholds, &HashMap::new(), 3);
+        assert_eq!(removed.len(), 2);
+        for page in 1..=3 {
+            assert_eq!(
+                removed.contains(&HeaderFooterItemKey::from(&item(
+                    page,
+                    "Repeated report header",
+                    800.0,
+                ))),
+                page > 1,
+            );
+            assert!(!removed.contains(&HeaderFooterItemKey::from(&item(
+                page,
+                &format!("Page {page} paragraph 5 unique content"),
+                500.0,
+            ))));
+        }
     }
 }
 
@@ -5941,7 +5378,7 @@ mod text_cluster_column_undercount_tests {
             width: text.len() as f32 * 5.0,
             height: 10.0,
             font: "F".into(),
-            font_resource: "F".into(),
+            font_tag: String::new(),
             font_size: 10.0,
             page: 1,
             is_bold: false,
@@ -5950,7 +5387,6 @@ mod text_cluster_column_undercount_tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -6219,7 +5655,7 @@ mod table_candidate_selection_tests {
             width: 50.0,
             height: 10.0,
             font: "F1".to_string(),
-            font_resource: "F1".to_string(),
+            font_tag: String::new(),
             font_size: 10.0,
             page: 1,
             is_bold: false,
@@ -6228,7 +5664,6 @@ mod table_candidate_selection_tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -7051,7 +6486,7 @@ mod tests {
             width,
             height,
             font: "Helvetica".to_string(),
-            font_resource: "Helvetica".to_string(),
+            font_tag: String::new(),
             font_size: height,
             page: 1,
             is_bold: false,
@@ -7060,7 +6495,6 @@ mod tests {
             is_strikeout: false,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 
@@ -7171,7 +6605,6 @@ mod tests {
             width: 280.0,
             height: 240.0,
             page: 1,
-            ..Default::default()
         }];
 
         let complexity = compute_layout_complexity(&items, &items, &rects, &lines);

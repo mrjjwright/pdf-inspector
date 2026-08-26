@@ -90,20 +90,6 @@ pub(crate) fn resolve_dict<'a>(
     }
 }
 
-/// Strip the subset prefix PDF producers prepend to an embedded subset font's
-/// `BaseFont` name: exactly six uppercase ASCII letters and a `+`.
-///
-/// `ABCDEF+Helvetica-Bold` → `Helvetica-Bold`. Names without that exact shape
-/// are returned unchanged.
-pub(crate) fn strip_subset_prefix(base_font: &str) -> &str {
-    let bytes = base_font.as_bytes();
-    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(u8::is_ascii_uppercase) {
-        &base_font[7..]
-    } else {
-        base_font
-    }
-}
-
 /// Build font width info for all fonts on a page
 pub(crate) fn build_font_widths(
     doc: &Document,
@@ -924,6 +910,12 @@ fn private_glyph_to_char(glyph_name: &str, base_font_name: Option<&str>) -> Opti
     }
 }
 
+fn strip_subset_prefix(font_name: &str) -> &str {
+    font_name
+        .split_once('+')
+        .map_or(font_name, |(_, stripped)| stripped)
+}
+
 fn is_ligature_char(ch: char) -> bool {
     matches!(
         ch,
@@ -1697,17 +1689,14 @@ fn score_text(text: &str) -> i32 {
 mod tests {
 
     #[test]
-    fn subset_prefix_stripping_needs_six_uppercase_letters_and_a_plus() {
-        use super::strip_subset_prefix;
-        assert_eq!(
-            strip_subset_prefix("ABCDEF+Helvetica-Bold"),
-            "Helvetica-Bold"
-        );
-        assert_eq!(strip_subset_prefix("Helvetica"), "Helvetica");
-        // Too few letters, lowercase letters, or a bare `+` are not subset tags.
-        assert_eq!(strip_subset_prefix("ABC+Helvetica"), "ABC+Helvetica");
-        assert_eq!(strip_subset_prefix("AbCdEf+Helvetica"), "AbCdEf+Helvetica");
-        assert_eq!(strip_subset_prefix("ABCDEF+"), "ABCDEF+");
+    fn item_font_name_prefers_family_over_resource_tag() {
+        use super::item_font_name;
+        assert_eq!(item_font_name("F2", "ABCDEF+CMMI10"), "ABCDEF+CMMI10");
+        assert_eq!(item_font_name("T22", "Times-Roman"), "Times-Roman");
+        // Distiller CID-convention resources keep the resource name:
+        // is_cid_font keys on the C2_/C0_ prefix for micro-gap joining.
+        assert_eq!(item_font_name("C2_0", "ABCDEE+SimSun"), "C2_0");
+        assert_eq!(item_font_name("C0_1", "ABCDEE+MSMincho"), "C0_1");
     }
 
     #[test]

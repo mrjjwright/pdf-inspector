@@ -73,59 +73,6 @@ pub struct LayoutComplexity {
     pub pages_with_columns: Vec<u32>,
 }
 
-/// A device RGB colour with components in `0.0..=1.0`.
-///
-/// Colours set with `g`/`k`/`sc`/`scn` are converted to RGB at the point the
-/// operator is read, so consumers only ever see one colour model.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Rgb {
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
-}
-
-/// One indirect object in the native PDF object graph.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PdfObjectRef {
-    pub object: u32,
-    pub generation: u16,
-}
-
-impl From<lopdf::ObjectId> for PdfObjectRef {
-    fn from(id: lopdf::ObjectId) -> Self {
-        Self {
-            object: id.0,
-            generation: id.1,
-        }
-    }
-}
-
-/// Native source of one extracted text fragment.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PdfSourceLocator {
-    pub page_object: PdfObjectRef,
-    /// Page object followed by nested Form XObjects, in paint order.
-    pub container_path: Vec<PdfObjectRef>,
-    pub content_stream: Option<PdfObjectRef>,
-    pub operation_index: u32,
-    /// Text-bearing element within a `TJ` array.
-    pub operand_index: Option<u32>,
-    /// Original string operand bytes before decoding and normalization.
-    pub raw_bytes: Vec<u8>,
-    /// Unicode text decoded from this one native operand before item merging.
-    pub decoded_text: String,
-    pub text_matrix: Option<[f32; 6]>,
-    pub ctm: Option<[f32; 6]>,
-    pub font_resource: String,
-    pub font_size: f32,
-    pub text_render_mode: i32,
-    pub char_spacing: f32,
-    pub word_spacing: f32,
-    pub text_rise: f32,
-    pub fill_color: Option<Rgb>,
-    pub stroke_color: Option<Rgb>,
-}
-
 /// A line segment from PDF path operators (`m`/`l`/`S`).
 #[derive(Debug, Clone)]
 pub struct PdfLine {
@@ -137,225 +84,17 @@ pub struct PdfLine {
 }
 
 /// A rectangle from a PDF `re` operator (cell boundary, border, etc.)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PdfRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
     pub page: u32,
-    /// Non-stroking (fill) colour in effect when the path was painted with a
-    /// fill operator (`f`/`F`/`f*`/`B`/`b`). `None` when the path was never
-    /// filled or the colour could not be resolved to RGB (patterns, unknown
-    /// colour spaces).
-    pub fill_color: Option<Rgb>,
-    /// Stroking colour in effect when the path was painted with a stroke
-    /// operator (`S`/`s`/`B`/`b`). `None` when the path was never stroked or
-    /// the colour could not be resolved to RGB.
-    pub stroke_color: Option<Rgb>,
-}
-
-/// One painted placement of an Image XObject on a page.
-///
-/// An image painted twice produces two entries with the same `xref` and
-/// different rects; the pixel and byte fields describe the shared XObject.
-#[derive(Debug, Clone)]
-pub struct PdfImage {
-    /// Object number of the Image XObject stream (the PDF cross-reference id).
-    pub xref: u32,
-    pub xref_generation: u16,
-    /// Resource names followed through page and nested Form dictionaries.
-    pub resource_path: Vec<String>,
-    pub paint_source: PdfSourceLocator,
-    pub is_inline: bool,
-    /// Left edge of the placement in PDF points, origin at the page bottom-left.
-    pub x: f32,
-    /// Bottom edge of the placement in PDF points, origin at the page bottom-left.
-    pub y: f32,
-    /// Placement width in PDF points (the axis-aligned bounds of the painted
-    /// unit square under the CTM, so a rotated image reports its bounding box).
-    pub width: f32,
-    /// Placement height in PDF points.
-    pub height: f32,
-    /// `/Width` from the image dictionary: the source raster's pixel width.
-    pub pixel_width: u32,
-    /// `/Height` from the image dictionary: the source raster's pixel height.
-    pub pixel_height: u32,
-    /// Length of the image stream as stored, still in its `/Filter` encoding.
-    pub byte_length: u64,
-    /// Page number (1-indexed).
-    pub page: u32,
-}
-
-/// Native page annotation evidence.
-#[derive(Debug, Clone, Default)]
-pub struct PdfAnnotation {
-    pub object: Option<PdfObjectRef>,
-    pub subtype: String,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub contents: Option<String>,
-    pub uri: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfFormField {
-    pub field_object: PdfObjectRef,
-    pub name: String,
-    pub field_type: String,
-    pub value: String,
-    pub page: u32,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfStructureElement {
-    pub object: PdfObjectRef,
-    pub parent_path: Vec<PdfObjectRef>,
-    pub role: String,
-    pub page_object: Option<PdfObjectRef>,
-    pub mcids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfMetadataEntry {
-    pub object: Option<PdfObjectRef>,
-    pub key: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfOutline {
-    pub object: PdfObjectRef,
-    pub parent_path: Vec<PdfObjectRef>,
-    pub title: String,
-    pub destination_object: Option<PdfObjectRef>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfPageLabel {
-    pub start_page_index: u32,
-    pub prefix: String,
-    pub style: String,
-    pub start_number: u32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdfAttachment {
-    pub name: String,
-    pub file_spec_object: Option<PdfObjectRef>,
-    pub stream_object: Option<PdfObjectRef>,
-    pub byte_length: u64,
-}
-
-/// Stable, pre-Markdown evidence for one detected table.
-#[derive(Debug, Clone)]
-pub struct StructuredTable {
-    /// Detection strategy that supplied the table (`tagged`, `line`, `rect`, or `heuristic`).
-    pub basis: String,
-    pub columns: Vec<f32>,
-    pub rows: Vec<f32>,
-    pub cells: Vec<Vec<String>>,
-    /// Indices into the containing page's `items` array.
-    pub item_indices: Vec<u32>,
-}
-
-/// One paragraph inferred from positioned text items by the Markdown layout pipeline.
-#[derive(Debug, Clone)]
-pub struct StructuredParagraph {
-    pub text: String,
-    /// Bounding box in PDF points, with the PDF bottom-left origin.
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    /// Indices into the containing page's `items` array.
-    pub item_indices: Vec<u32>,
-}
-
-/// One semantic block emitted by the canonical PDF layout pass.
-/// Markdown renders these blocks; content consumers use their plain text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StructuredBlock {
-    pub kind: String,
-    pub text: String,
-}
-
-/// Explicit edge between native, interpreted and derived evidence.
-#[derive(Debug, Clone, Default)]
-pub struct PdfEvidenceLink {
-    pub from: String,
-    pub to: String,
-    pub relation: String,
-}
-
-/// Stable, pre-Markdown evidence for one PDF page.
-#[derive(Debug, Clone)]
-pub struct StructuredPage {
-    /// 0-indexed page number.
-    pub page: u32,
-    /// Object number of the native PDF page dictionary.
-    /// Unlike the ordinal `page`, this is identity from the PDF object graph.
-    pub page_xref: u32,
-    /// Generation number paired with `page_xref` in the native object ID.
-    pub page_xref_generation: u16,
-    /// Visible CropBox (or MediaBox) as `[x0, y0, x1, y1]` in PDF points.
-    pub page_box: Option<[f32; 4]>,
-    /// Inherited MediaBox, before CropBox selection.
-    pub media_box: Option<[f32; 4]>,
-    /// Inherited CropBox, when explicitly present.
-    pub crop_box: Option<[f32; 4]>,
-    /// Inherited BleedBox, when present.
-    pub bleed_box: Option<[f32; 4]>,
-    /// Inherited TrimBox, when present.
-    pub trim_box: Option<[f32; 4]>,
-    /// Inherited ArtBox, when present.
-    pub art_box: Option<[f32; 4]>,
-    pub rotation: i32,
-    pub needs_ocr: bool,
-    pub ocr_reasons: Vec<String>,
-    /// Semantic text items after the same merge pass used by Markdown.
-    /// Paragraph and table item indices address this array.
-    pub items: Vec<TextItem>,
-    /// Unmerged text-showing operands for native layout and provenance work.
-    pub raw_items: Vec<TextItem>,
-    pub rects: Vec<PdfRect>,
-    pub lines: Vec<PdfLine>,
-    /// Every Image XObject placement painted on the page, in paint order.
-    pub images: Vec<PdfImage>,
-    /// Native annotation dictionaries, including links and widgets.
-    pub annotations: Vec<PdfAnnotation>,
-    /// MCID and resolved tagged-PDF role for this page.
-    pub tagged_roles: Vec<(i64, String)>,
-    /// Paragraphs inferred by the same line grouping and gap rule used for Markdown.
-    pub paragraphs: Vec<StructuredParagraph>,
-    pub tables: Vec<StructuredTable>,
-    /// Blocks in the exact order chosen by the Markdown layout engine.
-    pub blocks: Vec<StructuredBlock>,
-    pub evidence_links: Vec<PdfEvidenceLink>,
-}
-
-/// Structured extraction result. Markdown is deliberately not the source of these fields.
-#[derive(Debug, Clone)]
-pub struct StructuredPagesResult {
-    pub schema_version: String,
-    pub capabilities: Vec<String>,
-    pub form_fields: Vec<PdfFormField>,
-    pub structure_elements: Vec<PdfStructureElement>,
-    pub metadata: Vec<PdfMetadataEntry>,
-    pub outlines: Vec<PdfOutline>,
-    pub page_labels: Vec<PdfPageLabel>,
-    pub attachments: Vec<PdfAttachment>,
-    pub pages: Vec<StructuredPage>,
 }
 
 /// A text item with position information
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TextItem {
     /// The text content
     pub text: String,
@@ -367,15 +106,21 @@ pub struct TextItem {
     pub width: f32,
     /// Height (approximated from font size)
     pub height: f32,
-    /// Resolved PostScript font name from the font dictionary's `BaseFont`,
-    /// with any 6-uppercase-letter subset prefix stripped
-    /// (`ABCDEF+Helvetica-Bold` → `Helvetica-Bold`). Falls back to the page
-    /// resource id when the font dictionary has no `BaseFont`.
+    /// Font name: the `/BaseFont` family name ("ABCDEF+CMMI10"), which
+    /// identifies the actual face (see `extractor::fonts::item_font_name`
+    /// for the CID carve-out).
     pub font: String,
-    /// The page (or Form XObject) resource id the `Tf` operator named, such as
-    /// `F1` or `C2_0`. Per-resource-dictionary and meaningless outside the page
-    /// it came from, but some producer heuristics key on the naming convention.
-    pub font_resource: String,
+    /// The raw font resource tag ("F2", "T22") the item's show operator
+    /// selected. This is exactly what `font` carried before 1.16.0, with
+    /// the same caveats: the tag's namespace is the enclosing page or Form
+    /// XObject's `/Resources` (the same tag on another page may name a
+    /// different face), and an item merged from multiple runs keeps the
+    /// first run's tag. Within one page it distinguishes font *programs*
+    /// that share a family name (two subsets of the same face keep
+    /// distinct tags), which family-keyed `font` cannot. Empty for items
+    /// that don't originate from a content-stream show operator (images,
+    /// links, form fields, OCR).
+    pub font_tag: String,
     /// Font size
     pub font_size: f32,
     /// Page number (1-indexed)
@@ -397,12 +142,6 @@ pub struct TextItem {
     /// Marked Content ID from the content stream's BDC/BMC operator.
     /// Used to link this item to the PDF structure tree for tagged PDFs.
     pub mcid: Option<i64>,
-    /// Colour the glyphs paint with: the non-stroking colour, or the stroking
-    /// colour for stroke-only text render modes (`Tr 1`/`Tr 5`). `None` when
-    /// the colour could not be resolved to RGB.
-    pub color: Option<Rgb>,
-    /// Ordered native sources retained through splitting and merging.
-    pub source_locators: Vec<PdfSourceLocator>,
 }
 
 /// A line of text (grouped text items)
@@ -614,7 +353,7 @@ mod formatting_tests {
             width,
             height: 12.0,
             font: "F1".to_string(),
-            font_resource: "F1".to_string(),
+            font_tag: String::new(),
             font_size: 12.0,
             page: 1,
             is_bold: false,
@@ -623,7 +362,6 @@ mod formatting_tests {
             is_strikeout: strikeout,
             item_type: ItemType::Text,
             mcid: None,
-            ..Default::default()
         }
     }
 

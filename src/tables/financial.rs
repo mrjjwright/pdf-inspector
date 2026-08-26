@@ -104,7 +104,7 @@ pub(crate) fn try_split_financial_item(item: &TextItem) -> Option<Vec<TextItem>>
             width: sub_width,
             height: item.height,
             font: item.font.clone(),
-            font_resource: item.font_resource.clone(),
+            font_tag: item.font_tag.clone(),
             font_size: item.font_size,
             page: item.page,
             is_bold: item.is_bold,
@@ -113,8 +113,6 @@ pub(crate) fn try_split_financial_item(item: &TextItem) -> Option<Vec<TextItem>>
             is_strikeout: item.is_strikeout,
             item_type: item.item_type.clone(),
             mcid: item.mcid,
-            source_locators: item.source_locators.clone(),
-            color: item.color,
         });
     }
     Some(sub_items)

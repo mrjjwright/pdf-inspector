@@ -6,11 +6,11 @@ use pdf_inspector::types::ItemType;
 use pdf_inspector::types::TextLine;
 use pdf_inspector::{
     detect_pdf_type, detect_vector_grid_in_region_mem, extract_pages_markdown,
-    extract_pages_markdown_mem, extract_structured_pages_mem, extract_tables_in_regions_mem,
-    extract_text, extract_text_in_regions_mem, extract_text_with_positions,
-    extract_text_with_positions_mem, process_pdf_mem, process_pdf_mem_with_options,
-    process_pdf_with_options, to_markdown, to_markdown_from_items_with_rects_and_page_count,
-    MarkdownOptions, PdfError, PdfOptions, PdfType, TextItem,
+    extract_pages_markdown_mem, extract_tables_in_regions_mem, extract_text,
+    extract_text_in_regions_mem, extract_text_with_positions, extract_text_with_positions_mem,
+    process_pdf_mem, process_pdf_mem_with_options, process_pdf_with_options, to_markdown,
+    to_markdown_from_items_with_rects_and_page_count, MarkdownOptions, PdfError, PdfOptions,
+    PdfType, TextItem,
 };
 use std::collections::HashSet;
 
@@ -79,384 +79,6 @@ fn make_text_pdf(content: &str, media_box: &str) -> Vec<u8> {
     );
 
     pdf
-}
-
-fn make_object_pdf(objects: &[&str]) -> Vec<u8> {
-    make_object_pdf_with_trailer(objects, "")
-}
-
-fn make_object_pdf_with_trailer(objects: &[&str], trailer_extra: &str) -> Vec<u8> {
-    let mut pdf = b"%PDF-1.4\n".to_vec();
-    let mut offsets = vec![0usize];
-    for (index, body) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, body).as_bytes());
-    }
-    let xref_start = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
-    pdf.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in offsets.iter().skip(1) {
-        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R {} >>\nstartxref\n{}\n%%EOF",
-            offsets.len(),
-            trailer_extra,
-            xref_start
-        )
-        .as_bytes(),
-    );
-    pdf
-}
-
-#[test]
-fn test_structured_pages_exposes_native_table_evidence() {
-    let buf = std::fs::read("tests/fixtures/forecast_table_chart.pdf").unwrap();
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let page = &result.pages[0];
-
-    assert_eq!(page.page, 0);
-    assert!(page.page_box.is_some());
-    assert!(!page.items.is_empty());
-    assert!(
-        !page.tables.is_empty(),
-        "table evidence must survive before Markdown"
-    );
-    let table = &page.tables[0];
-    assert!(!table.cells.is_empty());
-    assert!(!table.item_indices.is_empty());
-    assert!(table
-        .item_indices
-        .iter()
-        .all(|&i| (i as usize) < page.items.len()));
-}
-
-#[test]
-fn test_structured_pages_exposes_native_page_object_identity() {
-    let buf = make_text_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET", "0 0 612 792");
-    let doc = lopdf::Document::load_mem(&buf).expect("fixture document");
-    let expected_page_xref = doc.get_pages()[&1].0;
-
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let page = &result.pages[0];
-    assert_eq!(page.page, 0, "public page ordinal stays zero-based");
-    assert_eq!(
-        page.page_xref, expected_page_xref,
-        "structured evidence must retain the native page dictionary object number"
-    );
-    assert_eq!(
-        page.page_xref_generation,
-        doc.get_pages()[&1].1,
-        "structured evidence must retain the page object's generation number"
-    );
-}
-
-#[test]
-fn test_structured_pages_exposes_all_inherited_page_boxes_and_rotation() {
-    let content = "BT /F1 12 Tf 20 180 Td (Boxes) Tj ET";
-    let buf = make_object_pdf(&[
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] /CropBox [10 20 290 380] /BleedBox [5 10 295 390] /TrimBox [15 25 285 375] /ArtBox [20 30 280 370] /Rotate 90 >>",
-        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-        &format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]);
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let page = &result.pages[0];
-    assert_eq!(page.media_box, Some([0.0, 0.0, 300.0, 400.0]));
-    assert_eq!(page.crop_box, Some([10.0, 20.0, 290.0, 380.0]));
-    assert_eq!(page.bleed_box, Some([5.0, 10.0, 295.0, 390.0]));
-    assert_eq!(page.trim_box, Some([15.0, 25.0, 285.0, 375.0]));
-    assert_eq!(page.art_box, Some([20.0, 30.0, 280.0, 370.0]));
-    assert_eq!(page.page_box, page.crop_box);
-    assert_eq!(page.rotation, 90);
-}
-
-#[test]
-fn test_structured_text_retains_tj_and_tj_array_operand_sources() {
-    let buf = make_text_pdf(
-        "BT /F1 12 Tf 72 720 Td (First) Tj 0 -20 Td [(Left) -1000 (Right)] TJ ET",
-        "0 0 612 792",
-    );
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let items = &result.pages[0].items;
-    let first = items.iter().find(|item| item.text == "First").unwrap();
-    assert_eq!(first.source_locators.len(), 1);
-    assert_eq!(first.source_locators[0].content_stream.unwrap().object, 4);
-    assert_eq!(first.source_locators[0].operand_index, None);
-    assert_eq!(first.source_locators[0].raw_bytes, b"First");
-    assert_eq!(first.source_locators[0].decoded_text, "First");
-    assert_eq!(first.source_locators[0].font_resource, "F1");
-    assert_eq!(first.source_locators[0].font_size, 12.0);
-    assert_eq!(first.source_locators[0].text_render_mode, 0);
-    assert!(first.source_locators[0].text_matrix.is_some());
-    assert!(first.source_locators[0].ctm.is_some());
-
-    let left = items.iter().find(|item| item.text == "Left").unwrap();
-    let right = items.iter().find(|item| item.text == "Right").unwrap();
-    assert_eq!(
-        left.source_locators[0].operation_index,
-        right.source_locators[0].operation_index
-    );
-    assert_eq!(left.source_locators[0].operand_index, Some(0));
-    assert_eq!(right.source_locators[0].operand_index, Some(2));
-    assert_eq!(left.source_locators[0].raw_bytes, b"Left");
-    assert_eq!(right.source_locators[0].decoded_text, "Right");
-    assert!(result.pages[0].evidence_links.iter().any(|link| link
-        .from
-        .starts_with("interpreted:textItem:")
-        && link.to.contains("/operation:")
-        && link.relation == "derivedFrom"));
-}
-
-#[test]
-fn test_structured_text_distinguishes_page_contents_streams() {
-    let buf = make_object_pdf(&[
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents [4 0 R 5 0 R] >>",
-        "<< /Length 34 >>\nstream\nBT /F1 12 Tf 72 720 Td (One) Tj ET\nendstream",
-        "<< /Length 34 >>\nstream\nBT /F1 12 Tf 72 700 Td (Two) Tj ET\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]);
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let items = &result.pages[0].items;
-    let one = items.iter().find(|item| item.text == "One").unwrap();
-    let two = items.iter().find(|item| item.text == "Two").unwrap();
-    assert_eq!(one.source_locators[0].content_stream.unwrap().object, 4);
-    assert_eq!(two.source_locators[0].content_stream.unwrap().object, 5);
-}
-
-#[test]
-fn test_normalized_merge_keeps_every_text_show_source() {
-    let buf = make_text_pdf(
-        "BT /F1 12 Tf 72 720 Td (Hel) Tj 18 0 Td (lo) Tj ET",
-        "0 0 612 792",
-    );
-    let items = extract_text_with_positions_mem(&buf).expect("positioned extraction");
-    let hello = items.iter().find(|item| item.text == "Hello").unwrap();
-    assert_eq!(hello.source_locators.len(), 2);
-    assert_ne!(
-        hello.source_locators[0].operation_index,
-        hello.source_locators[1].operation_index
-    );
-}
-
-#[test]
-fn test_nested_form_text_retains_complete_container_path() {
-    let form2 = "BT /F1 12 Tf 72 720 Td (Nested) Tj ET";
-    let form1 = "q /Fm2 Do Q";
-    let buf = make_object_pdf(&[
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
-        "<< /Length 7 >>\nstream\n/Fm1 Do\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        &format!("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /Fm2 7 0 R >> >> /Length {} >>\nstream\n{}\nendstream", form1.len(), form1),
-        &format!("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n{}\nendstream", form2.len(), form2),
-    ]);
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let nested = result.pages[0]
-        .items
-        .iter()
-        .find(|item| item.text == "Nested")
-        .unwrap();
-    let source = &nested.source_locators[0];
-    assert_eq!(source.content_stream.unwrap().object, 7);
-    assert_eq!(source.raw_bytes, b"Nested");
-    assert_eq!(source.decoded_text, "Nested");
-    assert_eq!(
-        source
-            .container_path
-            .iter()
-            .map(|id| id.object)
-            .collect::<Vec<_>>(),
-        vec![3, 6, 7]
-    );
-}
-
-#[test]
-fn test_structured_contract_declares_schema_capabilities_and_annotation_identity() {
-    let content = "BT /F1 12 Tf 72 720 Td (Linked) Tj ET";
-    let buf = make_object_pdf(&[
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [6 0 R] >>",
-        &format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        "<< /Type /Annot /Subtype /Link /Rect [70 710 130 730] /Contents (Open site) /A << /S /URI /URI (https://example.com) >> >>",
-    ]);
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    assert_eq!(result.schema_version, "pdf-inspector.structured.v6");
-    assert!(result
-        .capabilities
-        .iter()
-        .any(|value| value == "annotations"));
-    assert!(result.capabilities.iter().any(|value| value == "read_only"));
-    assert!(result
-        .capabilities
-        .iter()
-        .any(|value| value == "inferred_paragraphs"));
-    assert_eq!(result.pages[0].paragraphs.len(), 1);
-    assert_eq!(
-        result.pages[0].paragraphs[0].text,
-        "Linked https://example.com"
-    );
-    assert_eq!(result.pages[0].paragraphs[0].item_indices, vec![0, 1]);
-    assert!(result.pages[0].evidence_links.iter().any(|link| {
-        link.from == "derived:paragraph:0"
-            && link.to == "interpreted:textItem:0"
-            && link.relation == "uses"
-    }));
-    let annotation = &result.pages[0].annotations[0];
-    assert_eq!(annotation.object.unwrap().object, 6);
-    assert_eq!(annotation.subtype, "Link");
-    assert_eq!(annotation.contents.as_deref(), Some("Open site"));
-    assert_eq!(annotation.uri.as_deref(), Some("https://example.com"));
-}
-
-#[test]
-fn test_structured_contract_exposes_document_native_evidence() {
-    let content = "BT /F1 12 Tf 72 720 Td (Page) Tj ET";
-    let buf = make_object_pdf_with_trailer(
-        &[
-            "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /PageLabels << /Nums [0 << /S /D /P (P-) /St 3 >>] >> /Names << /EmbeddedFiles << /Names [(note.txt) 8 0 R] >> >> >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-            &format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            "<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>",
-            "<< /Title (Start) /Parent 6 0 R /Dest [3 0 R /Fit] >>",
-            "<< /Type /Filespec /F (note.txt) /EF << /F 9 0 R >> >>",
-            "<< /Type /EmbeddedFile /Length 3 >>\nstream\nabc\nendstream",
-            "<< /Title (Evidence PDF) /Author (Glinda) >>",
-        ],
-        "/Info 10 0 R",
-    );
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    assert!(result
-        .metadata
-        .iter()
-        .any(|entry| entry.key == "Title" && entry.value == "Evidence PDF"));
-    assert_eq!(result.outlines[0].object.object, 7);
-    assert_eq!(result.outlines[0].title, "Start");
-    assert_eq!(result.outlines[0].destination_object.unwrap().object, 3);
-    assert_eq!(result.page_labels[0].prefix, "P-");
-    assert_eq!(result.page_labels[0].start_number, 3);
-    assert_eq!(result.attachments[0].name, "note.txt");
-    assert_eq!(result.attachments[0].file_spec_object.unwrap().object, 8);
-    assert_eq!(result.attachments[0].stream_object.unwrap().object, 9);
-    assert_eq!(result.attachments[0].byte_length, 3);
-}
-
-#[test]
-fn test_structured_items_report_resolved_font_name_not_resource_id() {
-    let buf = make_text_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET", "0 0 612 792");
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let item = &result.pages[0].items[0];
-    assert_eq!(
-        item.font, "Helvetica",
-        "font must carry the BaseFont name, not the page resource id"
-    );
-    assert_eq!(
-        item.font_resource, "F1",
-        "the resource id stays available for producer heuristics"
-    );
-}
-
-#[test]
-fn test_structured_pages_list_image_placements() {
-    let buf = std::fs::read("tests/fixtures/text_page_with_watermark_image.pdf").unwrap();
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let images: Vec<_> = result.pages.iter().flat_map(|p| p.images.iter()).collect();
-    assert!(
-        !images.is_empty(),
-        "a page painting an image XObject must list it"
-    );
-    for image in &images {
-        assert!(image.xref > 0, "every placement names its XObject");
-        assert!(!image.is_inline);
-        assert!(!image.resource_path.is_empty());
-        assert_eq!(
-            image.paint_source.page_object.object,
-            result.pages[0].page_xref
-        );
-        assert!(
-            image.width > 0.0 && image.height > 0.0,
-            "placement rect must have extent: {image:?}"
-        );
-        assert!(
-            image.pixel_width > 0 && image.pixel_height > 0,
-            "pixel size comes from the image dictionary: {image:?}"
-        );
-        assert!(image.byte_length > 0, "stream must have bytes: {image:?}");
-    }
-}
-
-#[test]
-fn test_pages_without_images_list_none() {
-    let buf = make_text_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET", "0 0 612 792");
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    assert!(result.pages[0].images.is_empty());
-}
-
-#[test]
-fn test_inline_image_has_stream_operation_identity() {
-    let buf = make_text_pdf(
-        "q 10 0 0 10 20 30 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID abc EI Q",
-        "0 0 612 792",
-    );
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let image = result.pages[0]
-        .images
-        .iter()
-        .find(|image| image.is_inline)
-        .expect("inline image evidence");
-    assert_eq!(image.xref, 0);
-    assert_eq!(image.paint_source.content_stream.unwrap().object, 4);
-    assert!(image.resource_path[0].starts_with("inline["));
-    assert_eq!(
-        image.paint_source.page_object.object,
-        result.pages[0].page_xref
-    );
-}
-
-#[test]
-fn test_structured_pages_exposes_mcid_and_tag_role() {
-    let buf = std::fs::read("tests/fixtures/firecrawl_docs_tagged.pdf").unwrap();
-    let result = extract_structured_pages_mem(&buf, Some(&[0])).expect("structured extraction");
-    let page = &result.pages[0];
-    assert!(page.items.iter().any(|item| item.mcid.is_some()));
-    assert!(!page.tagged_roles.is_empty());
-    assert!(!result.structure_elements.is_empty());
-    assert!(result
-        .structure_elements
-        .iter()
-        .all(|element| element.object.object > 0));
-    assert!(result
-        .structure_elements
-        .iter()
-        .any(|element| !element.mcids.is_empty()));
-}
-
-#[test]
-fn test_structured_pages_preserves_formula_text() {
-    let buf = make_text_pdf(
-        "BT /F1 12 Tf 72 720 Td (CO) Tj /F1 8 Tf 0 -3 Td (2) Tj ET",
-        "0 0 612 792",
-    );
-    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
-    let text = result.pages[0]
-        .items
-        .iter()
-        .map(|item| item.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        text.contains("CO") && text.contains('2'),
-        "formula characters must survive: {text}"
-    );
 }
 
 fn make_recurring_contextual_folio_pdf() -> Vec<u8> {
@@ -660,7 +282,7 @@ fn make_text_item(text: &str, x: f32, y: f32, font_size: f32, page: u32) -> Text
         width: text.len() as f32 * font_size * 0.5,
         height: font_size,
         font: "Helvetica".to_string(),
-        font_resource: "Helvetica".to_string(),
+        font_tag: String::new(),
         font_size,
         page,
         is_bold: false,
@@ -669,7 +291,6 @@ fn make_text_item(text: &str, x: f32, y: f32, font_size: f32, page: u32) -> Text
         is_strikeout: false,
         item_type: ItemType::Text,
         mcid: None,
-        ..Default::default()
     }
 }
 
@@ -689,7 +310,7 @@ fn make_text_item_with_font(
         width: text.len() as f32 * font_size * 0.5,
         height: font_size,
         font: font.to_string(),
-        font_resource: font.to_string(),
+        font_tag: String::new(),
         font_size,
         page,
         is_bold: is_bold_font(font),
@@ -698,7 +319,6 @@ fn make_text_item_with_font(
         is_strikeout: false,
         item_type: ItemType::Text,
         mcid: None,
-        ..Default::default()
     }
 }
 
@@ -4792,44 +4412,6 @@ fn test_process_pdf_recovers_corrupted_startxref_pointer() {
     assert!(
         md.contains("Order Detail Report by Account") && md.contains("WIDGET ASSEMBLY"),
         "recovered document should extract its real text, got: {md:?}"
-    );
-}
-
-/// A scan that already carries its OCR result draws the page as a raster and
-/// puts the recognised words over it in text render mode 3. The visible pass
-/// drops that layer, so the page used to come back with empty Markdown, no
-/// items but an image placeholder, and `needs_ocr` — while `pdftotext` read
-/// the words fine. The layer is real text the producer wrote, so
-/// `extract_pages_markdown` must return it, `extract_structured_pages` must
-/// carry it as items, and the page must not be routed to OCR a second time.
-#[test]
-fn test_extract_pages_markdown_recovers_invisible_text_layer_over_a_scan() {
-    let buf = std::fs::read("tests/fixtures/scan_with_invisible_text_layer.pdf").unwrap();
-
-    let ext = extract_pages_markdown_mem(&buf, None).expect("fixture should extract");
-    let page = &ext.pages[0];
-    assert!(
-        page.markdown.contains("Recognised heading from the scan")
-            && page.markdown.contains("only as an invisible text layer"),
-        "the invisible text layer is the page's real text and must be returned, got: {:?}",
-        page.markdown
-    );
-    assert!(
-        !page.needs_ocr,
-        "a scan whose OCR result is already embedded must not be routed to OCR again"
-    );
-
-    let structured =
-        pdf_inspector::extract_structured_pages_mem(&buf, None).expect("fixture should extract");
-    let items_text: String = structured.pages[0]
-        .items
-        .iter()
-        .map(|item| item.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        items_text.contains("Recognised heading from the scan"),
-        "structured items must carry the recovered layer too, got: {items_text:?}"
     );
 }
 
