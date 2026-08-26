@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::structure_tree::StructRole;
-use crate::types::TextLine;
+use crate::types::{StructuredBlock, TextLine};
 
 use super::analysis::{
     bold_heading_level, calculate_font_stats, compute_heading_tiers, compute_paragraph_threshold,
@@ -45,6 +45,7 @@ pub(super) struct PositionedMarkdown {
     y: f32,
     x: f32,
     markdown: String,
+    blocks: Vec<StructuredBlock>,
     chart_order: Option<ChartProseOrder>,
 }
 
@@ -53,14 +54,83 @@ impl PositionedMarkdown {
         y: f32,
         x: f32,
         markdown: String,
+        blocks: Vec<StructuredBlock>,
         chart_order: Option<ChartProseOrder>,
     ) -> Self {
         Self {
             y,
             x,
             markdown,
+            blocks,
             chart_order,
         }
+    }
+}
+
+pub(crate) struct MarkdownLayoutResult {
+    pub(crate) markdown: String,
+    pub(crate) blocks: Vec<StructuredBlock>,
+}
+
+impl std::ops::Deref for MarkdownLayoutResult {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        &self.markdown
+    }
+}
+
+impl std::fmt::Display for MarkdownLayoutResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.markdown.fmt(formatter)
+    }
+}
+
+#[derive(Default)]
+struct StructuredBlockCollector {
+    blocks: Vec<StructuredBlock>,
+    current: Option<StructuredBlock>,
+}
+
+impl StructuredBlockCollector {
+    fn break_current(&mut self) {
+        if let Some(block) = self.current.take() {
+            if !block.text.trim().is_empty() {
+                self.blocks.push(block);
+            }
+        }
+    }
+
+    fn line(&mut self, kind: &str, text: &str, continue_current: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if !continue_current
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|block| block.kind != kind)
+        {
+            self.break_current();
+        }
+        let block = self.current.get_or_insert_with(|| StructuredBlock {
+            kind: kind.to_string(),
+            text: String::new(),
+        });
+        if !block.text.is_empty() {
+            block.text.push(' ');
+        }
+        block.text.push_str(text);
+    }
+
+    fn positioned(&mut self, blocks: &[StructuredBlock]) {
+        self.break_current();
+        self.blocks.extend(blocks.iter().cloned());
+    }
+
+    fn finish(mut self) -> Vec<StructuredBlock> {
+        self.break_current();
+        self.blocks
     }
 }
 
@@ -595,6 +665,7 @@ pub(super) fn merge_continuation_tables(
         if !continuation_pages.is_empty() {
             // Collect data rows from continuation pages
             let mut extra_rows = String::new();
+            let mut extra_blocks = Vec::new();
             for &cont_page in &continuation_pages {
                 if let Some(tables) = page_tables.get(&cont_page) {
                     let table_md = &tables[0].markdown;
@@ -605,12 +676,16 @@ pub(super) fn merge_continuation_tables(
                             extra_rows.push('\n');
                         }
                     }
+                    // The continuation header is repeated page furniture. Its
+                    // remaining rows belong to the same canonical table stream.
+                    extra_blocks.extend(tables[0].blocks.iter().skip(1).cloned());
                 }
             }
 
             // Append continuation rows to the first page's table
             if let Some(tables) = page_tables.get_mut(&first_page) {
                 tables[0].markdown.push_str(&extra_rows);
+                tables[0].blocks.extend(extra_blocks);
             }
 
             // Remove continuation pages from the map
@@ -647,6 +722,7 @@ fn flush_page_tables_and_images(
     inserted_images: &mut HashSet<(u32, usize)>,
     output: &mut String,
     in_paragraph: &mut bool,
+    structured: &mut StructuredBlockCollector,
 ) {
     let Some(blocks) = page_blocks.get(&page) else {
         return;
@@ -666,6 +742,7 @@ fn flush_page_tables_and_images(
         output.push('\n');
         output.push_str(&block.markdown);
         output.push('\n');
+        structured.positioned(&block.blocks);
         match kind {
             PositionedBlockKind::Table => {
                 inserted_tables.insert((page, idx));
@@ -688,9 +765,12 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
     struct_roles: Option<
         &std::collections::HashMap<u32, std::collections::HashMap<i64, StructRole>>,
     >,
-) -> String {
+) -> MarkdownLayoutResult {
     if lines.is_empty() && page_tables.is_empty() && page_images.is_empty() {
-        return String::new();
+        return MarkdownLayoutResult {
+            markdown: String::new(),
+            blocks: Vec::new(),
+        };
     }
 
     // Calculate font statistics
@@ -765,6 +845,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
     let overused_heading_levels = detect_overused_struct_heading_levels(&lines, struct_roles);
 
     let mut output = String::new();
+    let mut structured = StructuredBlockCollector::default();
     let mut current_page = 0u32;
     let mut prev_y = f32::MAX;
     let mut prev_x = 0.0f32;
@@ -815,6 +896,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                     &mut inserted_images,
                     &mut output,
                     &mut in_paragraph,
+                    &mut structured,
                 );
                 if in_paragraph {
                     output.push_str("\n\n");
@@ -839,6 +921,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                     &mut inserted_images,
                     &mut output,
                     &mut in_paragraph,
+                    &mut structured,
                 );
                 if in_paragraph {
                     output.push_str("\n\n");
@@ -875,6 +958,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                     output.push('\n');
                     output.push_str(&block.markdown);
                     output.push('\n');
+                    structured.positioned(&block.blocks);
                     match kind {
                         PositionedBlockKind::Table => {
                             inserted_tables.insert((current_page, idx));
@@ -911,6 +995,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             output.push_str("\n\n");
             in_paragraph = false;
             paragraph_in_wrapped_bold_run = false;
+            structured.break_current();
         }
         // Don't immediately end list on paragraph break
         // Let the continuation check below decide if we're still in a list
@@ -961,6 +1046,8 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
             output.push_str(trimmed);
             output.push_str("\n\n");
+            structured.line("caption", plain_trimmed, false);
+            structured.break_current();
             continue;
         }
 
@@ -1084,6 +1171,8 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 plain_text.clone()
             };
             output.push_str(&format!("{} {}\n\n", prefix, heading_text.trim()));
+            structured.line("heading", plain_trimmed, false);
+            structured.break_current();
             if is_toc_marker_heading(plain_trimmed) {
                 toc_suppress_page = Some(line.page);
             }
@@ -1109,6 +1198,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
             output.push_str(&format!("- {}", trimmed));
             output.push('\n');
+            structured.line("listItem", plain_trimmed, false);
             in_list = true;
             last_list_x = line.items.first().map(|i| i.x);
             continue;
@@ -1124,6 +1214,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             let formatted = format_list_item(trimmed);
             output.push_str(&formatted);
             output.push('\n');
+            structured.line("listItem", plain_trimmed, false);
             in_list = true;
             last_list_x = line.items.first().map(|i| i.x);
             continue;
@@ -1151,6 +1242,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 }
                 output.push_str(trimmed);
                 output.push('\n');
+                structured.line("listItem", plain_trimmed, true);
                 continue;
             } else {
                 in_list = false;
@@ -1169,6 +1261,8 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 paragraph_in_wrapped_bold_run = false;
             }
             output.push_str(&format!("> {}\n", trimmed));
+            structured.line("blockQuote", plain_trimmed, false);
+            structured.break_current();
             continue;
         }
 
@@ -1185,6 +1279,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
             output.push_str(plain_trimmed);
             output.push('\n');
+            structured.line("code", plain_trimmed, in_code_block);
             continue;
         }
 
@@ -1198,6 +1293,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
         }
         output.push_str(trimmed);
+        structured.line("paragraph", plain_trimmed, in_paragraph);
         paragraph_in_wrapped_bold_run = if in_paragraph {
             paragraph_in_wrapped_bold_run || line_in_wrapped_bold_run
         } else {
@@ -1221,6 +1317,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
         &mut inserted_images,
         &mut output,
         &mut in_paragraph,
+        &mut structured,
     );
     for &p in &all_content_pages {
         if p <= current_page {
@@ -1233,6 +1330,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             &mut inserted_images,
             &mut output,
             &mut in_paragraph,
+            &mut structured,
         );
     }
 
@@ -1242,7 +1340,10 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
     }
 
     // Clean up and post-process
-    clean_markdown(output, &options)
+    MarkdownLayoutResult {
+        markdown: clean_markdown(output, &options),
+        blocks: structured.finish(),
+    }
 }
 
 /// Convert text lines to markdown
@@ -1600,12 +1701,14 @@ mod tests {
                     600.0,
                     340.0,
                     "| Right metric | Value |\n|---|---|\n| A | 1 |\n".into(),
+                    Vec::new(),
                     Some(order),
                 ),
                 PositionedMarkdown::new(
                     550.0,
                     90.0,
                     "| Left metric | Value |\n|---|---|\n| B | 2 |\n".into(),
+                    Vec::new(),
                     Some(order),
                 ),
             ],
@@ -1618,12 +1721,14 @@ mod tests {
                     575.0,
                     90.0,
                     "![Left column figure](left-image)\n".into(),
+                    Vec::new(),
                     Some(order),
                 ),
                 PositionedMarkdown::new(
                     575.0,
                     340.0,
                     "![Right column figure](right-image)\n".into(),
+                    Vec::new(),
                     Some(order),
                 ),
             ],
@@ -2281,6 +2386,44 @@ mod tests {
         assert!(
             md.contains("1. ") && md.contains("A model has CB-1"),
             "numbered list item should remain intact: {md}"
+        );
+    }
+
+    #[test]
+    fn canonical_blocks_share_markdown_paragraph_and_formula_decisions() {
+        let lines = vec![
+            line_at("Gas limits", 1, 700.0),
+            line_at("Carbon dioxide CO₂ remains intact.", 1, 660.0),
+            line_at("The oxygen value is 0.5% O₂.", 1, 646.0),
+        ];
+        let layout = to_markdown_from_lines_with_tables_and_images(
+            lines,
+            MarkdownOptions {
+                detect_headers: false,
+                ..MarkdownOptions::default()
+            },
+            HashMap::new(),
+            HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            None,
+        );
+
+        assert!(layout
+            .markdown
+            .contains("Carbon dioxide CO₂ remains intact."));
+        assert_eq!(
+            layout.blocks,
+            vec![
+                StructuredBlock {
+                    kind: "paragraph".into(),
+                    text: "Gas limits".into()
+                },
+                StructuredBlock {
+                    kind: "paragraph".into(),
+                    text: "Carbon dioxide CO₂ remains intact. The oxygen value is 0.5% O₂.".into(),
+                },
+            ]
         );
     }
 }

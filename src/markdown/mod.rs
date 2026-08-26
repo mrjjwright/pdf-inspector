@@ -694,6 +694,22 @@ fn positioned_table(
         table.rows.first().copied().unwrap_or(0.0),
         table.columns.first().copied().unwrap_or(0.0),
         crate::tables::table_to_markdown(table),
+        table
+            .cells
+            .iter()
+            .filter_map(|row| {
+                let text = row
+                    .iter()
+                    .map(|cell| cell.trim())
+                    .filter(|cell| !cell.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                (!text.is_empty()).then(|| crate::types::StructuredBlock {
+                    kind: "tableRow".to_string(),
+                    text,
+                })
+            })
+            .collect(),
         chart_order,
     )
 }
@@ -1229,13 +1245,13 @@ pub(crate) struct MarkdownDocumentContext<'a> {
 ///
 /// Line-based detection runs first (strongest structural evidence), then rect-based,
 /// then heuristic fallback on unclaimed items.
-pub(crate) fn to_markdown_from_items_with_rects_and_lines(
+pub(crate) fn layout_from_items_with_rects_and_lines(
     items: Vec<TextItem>,
     options: MarkdownOptions,
     rects: &[crate::types::PdfRect],
     pdf_lines: &[crate::types::PdfLine],
     context: MarkdownDocumentContext<'_>,
-) -> String {
+) -> convert::MarkdownLayoutResult {
     use crate::tables::{
         content_width, detect_tables_from_lines, detect_tables_from_rects,
         detect_tables_from_struct_tree, detect_tables_with_page_width, try_build_rect_guided_table,
@@ -1253,7 +1269,10 @@ pub(crate) fn to_markdown_from_items_with_rects_and_lines(
     } = context;
 
     if items.is_empty() {
-        return String::new();
+        return convert::MarkdownLayoutResult {
+            markdown: String::new(),
+            blocks: Vec::new(),
+        };
     }
 
     // Table detection must retain the original collection because short
@@ -1861,6 +1880,7 @@ pub(crate) fn to_markdown_from_items_with_rects_and_lines(
                 img.y,
                 img.x,
                 img_md,
+                Vec::new(),
                 page_chart_prose_orders.get(&img.page).copied(),
             ));
     }
@@ -2110,6 +2130,16 @@ pub(crate) fn to_markdown_from_items_with_rects_and_lines(
         &band_split_page_set,
         effective_struct_roles,
     )
+}
+
+pub(crate) fn to_markdown_from_items_with_rects_and_lines(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: &[crate::types::PdfRect],
+    pdf_lines: &[crate::types::PdfLine],
+    context: MarkdownDocumentContext<'_>,
+) -> String {
+    layout_from_items_with_rects_and_lines(items, options, rects, pdf_lines, context).markdown
 }
 
 #[cfg(test)]

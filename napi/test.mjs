@@ -84,7 +84,7 @@ console.log('  extractTextWithPositions with pages: OK');
 console.log('Testing extractStructuredPages...');
 const tableFixture = readFileSync('../tests/fixtures/forecast_table_chart.pdf');
 const structured = extractStructuredPages(tableFixture);
-assert.equal(structured.schemaVersion, 'pdf-inspector.structured.v4');
+assert.equal(structured.schemaVersion, 'pdf-inspector.structured.v6');
 assert.ok(structured.capabilities.includes('native_text_provenance'));
 assert.ok(structured.capabilities.includes('read_only'));
 assert.ok(structured.pages.length > 0);
@@ -92,6 +92,16 @@ assert.ok(structured.pages[0].pageBox.length === 4);
 assert.ok(structured.pages[0].pageXref > 0);
 assert.equal(structured.pages[0].pageXrefGeneration, 0);
 assert.ok(structured.pages[0].items.length > 0);
+assert.ok(structured.pages[0].rawItems.length >= structured.pages[0].items.length);
+assert.ok(structured.capabilities.includes('semantic_text_items'));
+assert.ok(structured.capabilities.includes('raw_text_items'));
+assert.ok(structured.capabilities.includes('canonical_layout_blocks'));
+assert.ok(structured.pages[0].blocks.length > 0);
+const canonicalSemanticItems = extractTextWithPositions(tableFixture);
+assert.deepEqual(
+  structured.pages.flatMap(page => page.items.map(item => item.text)),
+  canonicalSemanticItems.map(item => item.text),
+);
 assert.ok(structured.pages[0].items.some(item => item.sourceLocators.length > 0));
 assert.ok(structured.pages[0].paragraphs.length > 0);
 assert.ok(structured.pages[0].paragraphs[0].itemIndices.length > 0);
