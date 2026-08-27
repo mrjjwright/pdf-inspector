@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::extractor::group_into_paragraph_flows_preserving_all_text;
 use crate::types::{
-    StructuredBlock, StructuredParagraph, StructuredSpan, StructuredTable, TextItem,
+    StructuredBlock, StructuredParagraph, StructuredSpan, StructuredTable, TextItem, TextLine,
 };
 
 /// Build the canonical semantic blocks directly from native structured evidence.
@@ -206,6 +206,7 @@ pub(crate) fn paragraphs_excluding(
     for flow in flows {
         let mut previous_y: Option<f32> = None;
         let mut previous_font_size: Option<f32> = None;
+        let mut previous_line: Option<TextLine> = None;
         for line in flow {
             let line_font_size = line
                 .items
@@ -219,7 +220,12 @@ pub(crate) fn paragraphs_excluding(
             let font_transition = previous_font_size.is_some_and(|size| {
                 (size - line_font_size).abs() >= base_font_transition(size, line_font_size)
             });
-            if previous_y.is_none_or(|y| y - line.y > break_gap) || marker_break || font_transition
+            let inline_continuation = previous_line
+                .as_ref()
+                .is_some_and(|previous| lines_are_adjacent_inline_fragments(previous, &line));
+            if previous_y.is_none_or(|y| y - line.y > break_gap)
+                || marker_break
+                || (font_transition && !inline_continuation)
             {
                 paragraphs.push(StructuredParagraph {
                     text: String::new(),
@@ -230,11 +236,14 @@ pub(crate) fn paragraphs_excluding(
                     item_indices: Vec::new(),
                 });
             }
-            previous_y = Some(line.y);
-            previous_font_size = Some(line_font_size);
             let paragraph = paragraphs.last_mut().expect("paragraph exists");
-            let line_text = line.text();
-            if !paragraph.text.is_empty() && !line_text.trim().is_empty() {
+            let line_text = structured_line_text(&line);
+            let inline_without_space = inline_continuation
+                && previous_font_size.is_some_and(|size| line_font_size < size);
+            if !paragraph.text.is_empty()
+                && !line_text.trim().is_empty()
+                && !inline_without_space
+            {
                 paragraph.text.push(' ');
             }
             paragraph.text.push_str(line_text.trim());
@@ -248,6 +257,9 @@ pub(crate) fn paragraphs_excluding(
                 used[index] = true;
                 paragraph.item_indices.push(index as u32);
             }
+            previous_y = Some(line.y);
+            previous_font_size = Some(line_font_size);
+            previous_line = Some(line);
         }
     }
 
@@ -274,6 +286,28 @@ pub(crate) fn paragraphs_excluding(
     }
     paragraphs.retain(|paragraph| !paragraph.text.trim().is_empty());
     paragraphs
+}
+
+fn lines_are_adjacent_inline_fragments(previous: &TextLine, current: &TextLine) -> bool {
+    let (Some(left), Some(right)) = (previous.items.last(), current.items.first()) else {
+        return false;
+    };
+    let smaller = left.font_size.min(right.font_size);
+    let larger = left.font_size.max(right.font_size).max(1.0);
+    if smaller / larger > 0.8 {
+        return false;
+    }
+    let vertical_overlap = (left.y + left.height).min(right.y + right.height) - left.y.max(right.y);
+    if vertical_overlap <= 0.0 {
+        return false;
+    }
+    let left_edge = left.x + left.width;
+    let gap = (right.x - left_edge).abs();
+    gap <= larger
+}
+
+fn structured_line_text(line: &TextLine) -> String {
+    line.text()
 }
 
 fn base_font_transition(left: f32, right: f32) -> f32 {
@@ -387,6 +421,25 @@ mod tests {
                 "Software body"
             ]
         );
+    }
+
+    #[test]
+    fn paragraph_keeps_adjacent_subscript_with_its_sentence() {
+        let mut prefix = item("CTX 300 O", 36.0, 727.68, 10.0);
+        prefix.width = 324.0;
+        let mut subscript = item("2 ", 360.05, 724.35, 5.83);
+        subscript.width = 4.67;
+        let mut suffix = item("Helium-free system)", 364.37, 727.68, 10.0);
+        suffix.width = 196.65;
+
+        let paragraphs = paragraphs_excluding(
+            &[prefix, subscript, suffix],
+            &HashSet::new(),
+        );
+
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].text, "CTX 300 O2 Helium-free system)");
+        assert_eq!(paragraphs[0].item_indices, vec![0, 1, 2]);
     }
 
     #[test]

@@ -2138,11 +2138,26 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
 
         let mut spanning_items = Vec::new();
         let mut column_items = Vec::new();
-        for item in page_items {
-            if spans_multiple_columns(&item, &columns) {
-                spanning_items.push(item);
+        for item in &page_items {
+            let continues_spanning = paragraph_item_continues_true_spanning_flow(
+                item,
+                &page_items,
+                &columns,
+            );
+            let inline_with_spanning = paragraph_item_is_inline_with_true_spanning_flow(
+                item,
+                &page_items,
+                &columns,
+            );
+            if (spans_multiple_columns(item, &columns)
+                && (!paragraph_item_starts_repeated_flow(item, &page_items)
+                    || paragraph_item_is_true_spanning_flow(item, &page_items, &columns)))
+                || continues_spanning
+                || inline_with_spanning
+            {
+                spanning_items.push(item.clone());
             } else {
-                column_items.push(item);
+                column_items.push(item.clone());
             }
         }
 
@@ -2152,18 +2167,8 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
         }
         let mut column_buckets: Vec<Vec<TextItem>> = vec![Vec::new(); columns.len()];
         for item in column_items {
-            let item_left = item.x;
-            let item_right = item.x + effective_width(&item);
-            let mut best_column = 0;
-            let mut best_overlap = f32::NEG_INFINITY;
-            for (column_index, column) in columns.iter().enumerate() {
-                let overlap = (item_right.min(column.x_max) - item_left.max(column.x_min)).max(0.0);
-                if overlap > best_overlap {
-                    best_overlap = overlap;
-                    best_column = column_index;
-                }
-            }
-            column_buckets[best_column].push(item);
+            let column_index = paragraph_flow_column_index(&item, &columns);
+            column_buckets[column_index].push(item);
         }
         flow_items.extend(
             column_buckets
@@ -2190,6 +2195,135 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
     }
 
     result
+}
+
+/// A repeated left edge is paragraph-flow evidence stronger than an item's
+/// width. A justified line can reach across an overly narrow detected region;
+/// its wrapped lines show which flow it actually belongs to.
+fn paragraph_item_starts_repeated_flow(item: &TextItem, items: &[TextItem]) -> bool {
+    items
+        .iter()
+        .filter(|other| {
+            other.page == item.page
+                && (other.x - item.x).abs()
+                    <= item.font_size.max(other.font_size).max(1.0) * 0.5
+        })
+        .take(2)
+        .count()
+        >= 2
+}
+
+/// Distinguish a justified line that merely reaches into its neighbour from a
+/// real page-spanning paragraph. A line crossing 3 detected regions is page-wide.
+/// Two fragments on the same baseline are also one spanning line, even when an
+/// inline subscript or font change caused the PDF to emit separate text items.
+fn paragraph_item_is_true_spanning_flow(
+    item: &TextItem,
+    items: &[TextItem],
+    columns: &[ColumnRegion],
+) -> bool {
+    let item_left = item.x;
+    let item_right = item.x + effective_width(item);
+    let overlap_count = columns
+        .iter()
+        .filter(|column| item_right > column.x_min && item_left < column.x_max)
+        .count();
+    if overlap_count >= 3 {
+        return true;
+    }
+    let baseline_tolerance = item.font_size.max(1.0) * 0.5;
+    let gap_tolerance = item.font_size.max(1.0);
+    items.iter().any(|other| {
+        if std::ptr::eq(other, item) || (other.y - item.y).abs() > baseline_tolerance {
+            return false;
+        }
+        let other_left = other.x;
+        let other_right = other.x + effective_width(other);
+        (other_left - item_right).abs() <= gap_tolerance
+            || (item_left - other_right).abs() <= gap_tolerance
+    })
+}
+
+fn paragraph_item_continues_true_spanning_flow(
+    item: &TextItem,
+    items: &[TextItem],
+    columns: &[ColumnRegion],
+) -> bool {
+    let x_tolerance = item.font_size.max(1.0) * 0.5;
+    items.iter().any(|previous| {
+        if std::ptr::eq(previous, item)
+            || (previous.x - item.x).abs() > x_tolerance
+            || previous.y <= item.y
+        {
+            return false;
+        }
+        let line_gap = previous.y - item.y;
+        let max_line_gap = item.font_size.max(previous.font_size).max(1.0) * 1.5;
+        line_gap <= max_line_gap
+            && !matches!(previous.text.trim_end().chars().last(), Some('.' | '?' | '!' | ':'))
+            && paragraph_item_is_true_spanning_flow(previous, items, columns)
+    })
+}
+
+fn paragraph_item_is_inline_with_true_spanning_flow(
+    item: &TextItem,
+    items: &[TextItem],
+    columns: &[ColumnRegion],
+) -> bool {
+    items.iter().any(|neighbour| {
+        if std::ptr::eq(neighbour, item)
+            || !paragraph_item_is_true_spanning_flow(neighbour, items, columns)
+        {
+            return false;
+        }
+        let baseline_tolerance = item.font_size.max(neighbour.font_size).max(1.0) * 0.5;
+        if (neighbour.y - item.y).abs() > baseline_tolerance {
+            return false;
+        }
+        let item_left = item.x;
+        let item_right = item.x + effective_width(item);
+        let neighbour_left = neighbour.x;
+        let neighbour_right = neighbour.x + effective_width(neighbour);
+        let gap = if item_left >= neighbour_right {
+            item_left - neighbour_right
+        } else if neighbour_left >= item_right {
+            neighbour_left - item_right
+        } else {
+            0.0
+        };
+        gap <= item.font_size.max(neighbour.font_size).max(1.0)
+    })
+}
+
+/// Keep wrapped lines with the column where they start.
+///
+/// Width-based overlap can put two lines with the same left edge into different
+/// columns merely because one line is longer. The left edge is the stable
+/// evidence for paragraph flow; overlap is only needed when the edge falls in
+/// a gap outside every detected column.
+fn paragraph_flow_column_index(item: &TextItem, columns: &[ColumnRegion]) -> usize {
+    if let Some((index, _)) = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| item.x >= column.x_min && item.x <= column.x_max)
+        .max_by(|(_, left), (_, right)| left.x_min.total_cmp(&right.x_min))
+    {
+        return index;
+    }
+
+    let item_right = item.x + effective_width(item);
+    columns
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| {
+            let left_overlap =
+                (item_right.min(left.x_max) - item.x.max(left.x_min)).max(0.0);
+            let right_overlap =
+                (item_right.min(right.x_max) - item.x.max(right.x_min)).max(0.0);
+            left_overlap.total_cmp(&right_overlap)
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0)
 }
 
 fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
@@ -3258,6 +3392,7 @@ fn group_single_column(items: Vec<TextItem>, adaptive_threshold: f32) -> Vec<Tex
     lines
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4176,6 +4311,82 @@ mod tests {
                 "one paragraph flow joined opposite columns: {text}"
             );
         }
+    }
+
+    #[test]
+    fn paragraph_flow_keeps_same_left_edge_in_one_column_regardless_of_line_width() {
+        let columns = vec![
+            ColumnRegion {
+                x_min: 200.0,
+                x_max: 260.0,
+            },
+            ColumnRegion {
+                x_min: 260.0,
+                x_max: 380.0,
+            },
+        ];
+        let mut long_line = make_item(1, 209.0, 400.0, "A long wrapped line");
+        long_line.width = 150.0;
+        let mut short_line = make_item(1, 209.0, 390.0, "its short continuation");
+        short_line.width = 88.0;
+
+        assert_eq!(paragraph_flow_column_index(&long_line, &columns), 0);
+        assert_eq!(paragraph_flow_column_index(&short_line, &columns), 0);
+        assert!(paragraph_item_starts_repeated_flow(
+            &long_line,
+            &[long_line.clone(), short_line]
+        ));
+        assert!(!paragraph_item_is_true_spanning_flow(
+            &long_line,
+            &[long_line.clone()],
+            &columns
+        ));
+    }
+
+    #[test]
+    fn paragraph_flow_preserves_page_wide_and_inline_split_spanning_lines() {
+        let columns = vec![
+            ColumnRegion { x_min: 36.0, x_max: 330.0 },
+            ColumnRegion { x_min: 330.0, x_max: 376.0 },
+            ColumnRegion { x_min: 376.0, x_max: 562.0 },
+        ];
+        let mut page_wide = make_item(1, 36.0, 700.0, "page-wide line");
+        page_wide.width = 526.0;
+        assert!(paragraph_item_is_true_spanning_flow(
+            &page_wide,
+            &[page_wide.clone()],
+            &columns
+        ));
+
+        let mut left = make_item(1, 36.0, 728.0, "left part");
+        left.width = 324.0;
+        let mut right = make_item(1, 364.0, 728.0, "right part");
+        right.width = 197.0;
+        assert!(paragraph_item_is_true_spanning_flow(
+            &left,
+            &[left.clone(), right],
+            &columns
+        ));
+
+        let mut preceding = make_item(1, 36.0, 700.0, "paragraph continues through");
+        preceding.width = 526.0;
+        let mut final_line = make_item(1, 36.0, 688.0, "the final short line.");
+        final_line.width = 120.0;
+        assert!(paragraph_item_continues_true_spanning_flow(
+            &final_line,
+            &[preceding, final_line.clone()],
+            &columns
+        ));
+
+        let mut base = make_item(1, 36.0, 728.0, "O");
+        base.width = 324.0;
+        let mut subscript = make_item(1, 360.0, 724.5, "2");
+        subscript.width = 5.0;
+        assert!(paragraph_item_is_inline_with_true_spanning_flow(
+            &subscript,
+            &[base, subscript.clone(), make_item(1, 365.0, 728.0, "continuation")],
+            &columns
+        ));
     }
 
     #[test]
