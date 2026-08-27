@@ -159,9 +159,21 @@ pub struct StructuredParagraphJs {
 }
 
 #[napi(object)]
+pub struct StructuredSpanJs {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+}
+
+#[napi(object)]
 pub struct StructuredBlockJs {
+    pub page: u32,
     pub kind: String,
     pub text: String,
+    pub level: Option<u8>,
+    pub spans: Vec<StructuredSpanJs>,
 }
 
 #[napi(object)]
@@ -689,8 +701,21 @@ pub fn extract_structured_pages(
                         .blocks
                         .into_iter()
                         .map(|block| StructuredBlockJs {
+                            page: block.page,
                             kind: block.kind,
                             text: block.text,
+                            level: block.level,
+                            spans: block
+                                .spans
+                                .into_iter()
+                                .map(|span| StructuredSpanJs {
+                                    text: span.text,
+                                    bold: span.bold,
+                                    italic: span.italic,
+                                    underline: span.underline,
+                                    strikeout: span.strikeout,
+                                })
+                                .collect(),
                         })
                         .collect(),
                 })

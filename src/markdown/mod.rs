@@ -127,128 +127,6 @@ pub(crate) fn merge_chart_regions(
 
 pub(crate) type PageChartRegions = HashMap<u32, Vec<(f32, f32, f32, f32)>>;
 
-#[cfg(test)]
-pub(crate) fn infer_structured_paragraphs(
-    items: &[TextItem],
-) -> Vec<crate::types::StructuredParagraph> {
-    infer_structured_paragraphs_excluding(items, &std::collections::HashSet::new())
-}
-
-pub(crate) fn infer_structured_paragraphs_excluding(
-    items: &[TextItem],
-    excluded_indices: &std::collections::HashSet<u32>,
-) -> Vec<crate::types::StructuredParagraph> {
-    use crate::extractor::group_into_paragraph_flows_preserving_all_text;
-    use analysis::{compute_paragraph_threshold, is_paragraph_break};
-
-    if items.is_empty() {
-        return Vec::new();
-    }
-
-    let paragraph_items: Vec<TextItem> = items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| {
-            !excluded_indices.contains(&(*index as u32)) && !is_image_placeholder(&item.text)
-        })
-        .map(|(_, item)| item)
-        .cloned()
-        .collect();
-    let flows = group_into_paragraph_flows_preserving_all_text(paragraph_items);
-    let lines: Vec<crate::types::TextLine> = flows.iter().flatten().cloned().collect();
-    let base_size = analysis::calculate_font_stats(&lines).most_common_size;
-    let threshold = compute_paragraph_threshold(&lines, base_size);
-    let mut paragraphs: Vec<crate::types::StructuredParagraph> = Vec::new();
-    let mut used = vec![false; items.len()];
-
-    for flow in flows {
-        let mut previous_y = f32::MAX;
-        for line in flow {
-            let is_bullet_line = line
-                .items
-                .iter()
-                .any(|item| matches!(item.text.trim(), "•" | "●" | "▪"));
-            let is_toc_line = line.items.iter().any(|item| {
-                let trimmed = item.text.trim();
-                trimmed.len() >= 4
-                    && trimmed
-                        .chars()
-                        .filter(|&character| character == '.')
-                        .count()
-                        >= 4
-            });
-            if is_paragraph_break(previous_y, line.y, threshold)
-                || previous_y == f32::MAX
-                || is_bullet_line
-                || is_toc_line
-            {
-                paragraphs.push(crate::types::StructuredParagraph {
-                    text: String::new(),
-                    x: f32::MAX,
-                    y: f32::MAX,
-                    width: 0.0,
-                    height: 0.0,
-                    item_indices: Vec::new(),
-                });
-            }
-            previous_y = line.y;
-            let paragraph = paragraphs.last_mut().expect("paragraph was created");
-            let line_text = line.text();
-            if !paragraph.text.is_empty() && !line_text.is_empty() {
-                paragraph.text.push(' ');
-            }
-            paragraph.text.push_str(line_text.trim());
-
-            for line_item in &line.items {
-                let index = items
-                    .iter()
-                    .enumerate()
-                    .find(|(index, item)| {
-                        !used[*index]
-                            && item.text == line_item.text
-                            && item.x == line_item.x
-                            && item.y == line_item.y
-                            && item.width == line_item.width
-                            && item.height == line_item.height
-                    })
-                    .map(|(index, _)| index)
-                    .expect("grouped text item must come from the page items");
-                used[index] = true;
-                paragraph.item_indices.push(index as u32);
-            }
-        }
-    }
-
-    for paragraph in &mut paragraphs {
-        let selected: Vec<&TextItem> = paragraph
-            .item_indices
-            .iter()
-            .map(|&index| &items[index as usize])
-            .collect();
-        let left = selected.iter().map(|item| item.x).fold(f32::MAX, f32::min);
-        let bottom = selected.iter().map(|item| item.y).fold(f32::MAX, f32::min);
-        let right = selected
-            .iter()
-            .map(|item| item.x + item.width)
-            .fold(f32::MIN, f32::max);
-        let top = selected
-            .iter()
-            .map(|item| item.y + item.height)
-            .fold(f32::MIN, f32::max);
-        paragraph.x = left;
-        paragraph.y = bottom;
-        paragraph.width = right - left;
-        paragraph.height = top - bottom;
-    }
-
-    paragraphs
-}
-
-fn is_image_placeholder(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.starts_with("[Image: ") && trimmed.ends_with(']')
-}
-
 /// Compute the chart masks used by both layout analysis and Markdown output.
 ///
 /// Keeping the rect-backed and dense-line heuristics behind one entry point
@@ -1017,7 +895,7 @@ impl TableDetectionOutput {
                 self.markdown_by_page
                     .entry(page)
                     .or_default()
-                    .push(positioned_table(table, chart_order));
+                    .push(positioned_table(page, table, chart_order));
             }
             #[cfg(feature = "ocr")]
             TableOutputMode::CompleteTables => {
@@ -1047,6 +925,7 @@ struct MarkdownConversionOutput {
 }
 
 fn positioned_table(
+    page: u32,
     table: &crate::tables::Table,
     chart_order: Option<ChartProseOrder>,
 ) -> PositionedMarkdown {
@@ -1065,8 +944,11 @@ fn positioned_table(
                     .collect::<Vec<_>>()
                     .join(" | ");
                 (!text.is_empty()).then(|| crate::types::StructuredBlock {
+                    page,
                     kind: "tableRow".to_string(),
                     text,
+                    level: None,
+                    spans: Vec::new(),
                 })
             })
             .collect(),
@@ -3723,7 +3605,7 @@ mod tests {
             paragraph_item("before it ends.", 692.0),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 1);
         assert_eq!(
@@ -3740,7 +3622,7 @@ mod tests {
             paragraph_item("Second paragraph starts.", 670.0),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(
@@ -3757,7 +3639,7 @@ mod tests {
             paragraph_item("second visual line.", 706.0),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs[0].item_indices, vec![0, 1]);
     }
@@ -3780,7 +3662,7 @@ mod tests {
             ));
         }
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 2);
         assert!(paragraphs[0].text.contains("Left column prose line 0"));
@@ -3808,9 +3690,17 @@ mod tests {
         }
         items.push(paragraph_item_at("The next section", 42.0, 454.0));
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
-        assert_eq!(paragraphs.len(), 5);
+        assert_eq!(
+            paragraphs.len(),
+            5,
+            "paragraphs: {:?}",
+            paragraphs
+                .iter()
+                .map(|paragraph| &paragraph.text)
+                .collect::<Vec<_>>()
+        );
         for column in 0..3 {
             let paragraph = paragraphs
                 .iter()
@@ -3837,7 +3727,7 @@ mod tests {
             paragraph_item_at("before being sent to the central unit.", 106.8, 435.4),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(
@@ -3857,7 +3747,7 @@ mod tests {
             paragraph_item("[Image: Im0]", 706.0),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 1);
         assert_eq!(paragraphs[0].text, "Real paragraph text.");
@@ -3872,7 +3762,7 @@ mod tests {
         ];
         let excluded = std::collections::HashSet::from([1]);
 
-        let paragraphs = infer_structured_paragraphs_excluding(&items, &excluded);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &excluded);
 
         assert_eq!(paragraphs.len(), 1);
         assert_eq!(paragraphs[0].text, "Real paragraph text.");
@@ -3887,7 +3777,7 @@ mod tests {
             paragraph_item("3 Maintenance ................................. 19", 692.0),
         ];
 
-        let paragraphs = infer_structured_paragraphs(&items);
+        let paragraphs = crate::structured::paragraphs_excluding(&items, &HashSet::new());
 
         assert_eq!(paragraphs.len(), 3);
         assert_eq!(paragraphs[0].item_indices, vec![0]);

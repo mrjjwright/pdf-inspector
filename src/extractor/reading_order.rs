@@ -66,7 +66,10 @@ fn page_x_bounds(items: &[TextItem], images: &[ImageRegion]) -> Option<(f32, f32
 }
 
 fn group_rows(items: &[TextItem]) -> Vec<Row<'_>> {
-    const Y_TOLERANCE: f32 = 3.0;
+    // Independent text frames in the same visual row often use baselines that
+    // differ by up to most of a body-text line. Eight points keeps 9–12pt column
+    // prose together as row evidence without reaching the next line.
+    const Y_TOLERANCE: f32 = 8.0;
     let mut sorted: Vec<&TextItem> = items.iter().collect();
     sorted.sort_by(|left, right| right.y.total_cmp(&left.y));
     let mut rows: Vec<Row<'_>> = Vec::new();
@@ -248,6 +251,93 @@ fn local_flow_below_full_width_image(
     })
 }
 
+fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<ColumnFlowBand> {
+    let page_mid = (x_min + x_max) / 2.0;
+    let page_width = x_max - x_min;
+    let mut candidates: Vec<(f32, f32)> = items
+        .iter()
+        .filter(|left| left.x + effective_width(left) / 2.0 < page_mid)
+        .flat_map(|left| {
+            items.iter().filter_map(move |right| {
+                // Independent column frames need not share baselines. Accept
+                // a stagger up to one body line, derived from the glyph boxes,
+                // while the stable gutter and repeated-run gates below provide
+                // the column evidence. A fixed row tolerance handled one
+                // language of the same brochure and missed another.
+                let baseline_stagger = left.height.max(right.height) * 1.25;
+                if right.x + effective_width(right) / 2.0 < page_mid
+                    || (left.y - right.y).abs() > baseline_stagger
+                    || left.mcid.is_none()
+                    || right.mcid.is_none()
+                    || left.mcid == right.mcid
+                {
+                    return None;
+                }
+                let gap = right.x - (left.x + effective_width(left));
+                let left_side = [left];
+                let right_side = [right];
+                if gap < -2.0
+                    || gap > page_width * 0.12
+                    || !side_is_prose(&left_side)
+                    || !side_is_prose(&right_side)
+                {
+                    return None;
+                }
+                Some((
+                    (left.x + effective_width(left) + right.x) / 2.0,
+                    (left.y + right.y) / 2.0,
+                ))
+            })
+        })
+        .collect();
+    if candidates.len() < MIN_ALIGNED_ROWS {
+        return None;
+    }
+    candidates.sort_by(|left, right| right.1.total_cmp(&left.1));
+
+    // A page may contain a short local two-column section between spanning
+    // headings or prose. Keep vertically adjacent rows together instead of
+    // asking a whole-page histogram to explain both layouts at once.
+    let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+    for candidate in candidates {
+        if let Some(run) = runs.last_mut().filter(|run| {
+            let previous = run.last().expect("run is non-empty");
+            let mean_split = run.iter().map(|entry| entry.0).sum::<f32>() / run.len() as f32;
+            previous.1 - candidate.1 <= 28.0
+                && (mean_split - candidate.0).abs() <= SPLIT_CLUSTER_TOLERANCE
+        }) {
+            run.push(candidate);
+        } else {
+            runs.push(vec![candidate]);
+        }
+    }
+    let run = runs.into_iter().max_by_key(Vec::len)?;
+    if run.len() < MIN_ALIGNED_ROWS {
+        return None;
+    }
+    let split_x = run.iter().map(|entry| entry.0).sum::<f32>() / run.len() as f32;
+    let y_top = run
+        .iter()
+        .map(|entry| entry.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        + 12.0;
+    let y_bottom = run
+        .iter()
+        .map(|entry| entry.1)
+        .fold(f32::INFINITY, f32::min)
+        - 12.0;
+
+    // Table items have already been removed before this reading-order pass.
+    // Repeated prose on both sides of one stable gutter is therefore direct
+    // column evidence; requiring a full-width text item would miss layouts
+    // whose spanning heading is visually short.
+    Some(ColumnFlowBand {
+        split_x,
+        y_bottom,
+        y_top,
+    })
+}
+
 fn paired_column_images(
     items: &[TextItem],
     images: &[ImageRegion],
@@ -379,18 +469,19 @@ fn paired_column_images(
     })
 }
 
-pub(crate) fn infer_image_anchored_flow(
+pub(crate) fn infer_region_flow(
     items: &[TextItem],
     images: &[ImageRegion],
     detected_split: Option<f32>,
 ) -> Option<ColumnFlowBand> {
-    if items.is_empty() || images.is_empty() {
+    if items.is_empty() {
         return None;
     }
     let (x_min, x_max) = page_x_bounds(items, images)?;
     detected_split
         .and_then(|split_x| paired_column_images(items, images, split_x, x_min, x_max))
         .or_else(|| local_flow_below_full_width_image(items, images, x_min, x_max))
+        .or_else(|| repeated_gutter_flow(items, x_min, x_max))
 }
 
 /// Partition a page into the topological order `above -> left -> right -> below`.
@@ -464,7 +555,7 @@ mod tests {
             items.push(item("right column prose words", 280.0, y, 210.0));
         }
         let images = vec![(55.0, 250.0, 490.0, 680.0)];
-        let band = infer_image_anchored_flow(&items, &images, None).unwrap();
+        let band = infer_region_flow(&items, &images, None).unwrap();
         assert!((band.split_x - 272.5).abs() < 2.0);
         let graph = build_region_graph(items, band);
         assert_eq!(graph.len(), 4);
@@ -485,7 +576,7 @@ mod tests {
         }
         let images = vec![(55.0, 250.0, 490.0, 680.0)];
 
-        assert!(infer_image_anchored_flow(&items, &images, None).is_some());
+        assert!(infer_region_flow(&items, &images, None).is_some());
     }
 
     #[test]
@@ -521,7 +612,7 @@ mod tests {
             (55.0, 380.0, 255.0, 530.0),
             (280.0, 560.0, 490.0, 680.0),
         ];
-        let band = infer_image_anchored_flow(&items, &images, Some(270.0)).unwrap();
+        let band = infer_region_flow(&items, &images, Some(270.0)).unwrap();
         let graph = build_region_graph(items, band);
         assert_eq!(graph[0].kind, RegionKind::FullWidth);
         assert_eq!(graph[1].kind, RegionKind::Column);
@@ -552,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_header_logos_do_not_anchor_page_columns() {
+    fn repeated_prose_gutter_outweighs_unhelpful_header_logos() {
         let mut items = Vec::new();
         for index in 0..7 {
             items.push(item(
@@ -575,11 +666,11 @@ mod tests {
             (60.0, 718.0, 210.0, 768.0),
             (280.0, 720.0, 450.0, 770.0),
         ];
-        assert!(infer_image_anchored_flow(&items, &images, Some(270.0)).is_none());
+        assert!(infer_region_flow(&items, &images, Some(270.0)).is_none());
     }
 
     #[test]
-    fn wide_banner_does_not_anchor_local_columns() {
+    fn repeated_prose_gutter_does_not_require_a_banner_anchor() {
         let mut items = Vec::new();
         for index in 0..7 {
             let y = 270.0 - index as f32 * 14.0;
@@ -587,6 +678,94 @@ mod tests {
             items.push(item("right column prose words", 280.0, y, 210.0));
         }
         let images = vec![(55.0, 310.0, 490.0, 550.0)];
-        assert!(infer_image_anchored_flow(&items, &images, None).is_none());
+        assert!(infer_region_flow(&items, &images, None).is_none());
+    }
+
+    #[test]
+    fn repeated_gutter_recovers_local_columns_between_spanning_content() {
+        let mut items = vec![
+            item("A spanning section heading", 55.0, 240.0, 435.0),
+            item("A spanning paragraph after the section", 55.0, 80.0, 435.0),
+        ];
+        for index in 0..6 {
+            let y = 190.0 - index as f32 * 14.0;
+            let mut left = item("left column prose continues here", 55.0, y, 205.0);
+            left.mcid = Some(100 + index as i64);
+            let mut right = item("right column prose continues here", 285.0, y + 5.0, 205.0);
+            right.mcid = Some(200 + index as i64);
+            items.push(left);
+            items.push(right);
+        }
+
+        let band = infer_region_flow(&items, &[], None).expect("local columns");
+        let graph = build_region_graph(items, band);
+        assert_eq!(graph.len(), 4);
+        assert_eq!(graph[0].kind, RegionKind::FullWidth);
+        assert_eq!(graph[1].kind, RegionKind::Column);
+        assert!(graph[1].items.iter().all(|entry| entry.x < band.split_x));
+        assert_eq!(graph[2].kind, RegionKind::Column);
+        assert!(graph[2].items.iter().all(|entry| entry.x >= band.split_x));
+        assert_eq!(graph[3].kind, RegionKind::FullWidth);
+    }
+
+    #[test]
+    fn repeated_gutter_accepts_staggered_teledyne_column_baselines() {
+        let mut items = vec![
+            item("left line one has enough prose words", 36.0, 328.8, 276.3),
+            item("left line two has enough prose words", 36.0, 318.0, 273.2),
+            item("right line one has enough prose words", 314.7, 312.2, 247.5),
+            item("left line three has enough prose words", 36.0, 307.2, 273.3),
+            item("right line two has enough prose words", 314.7, 301.9, 246.9),
+            item("left line four has enough prose words", 36.0, 296.4, 274.2),
+            item(
+                "right line three has enough prose words",
+                314.7,
+                291.7,
+                247.9,
+            ),
+            item("left line five has enough prose words", 36.0, 285.6, 273.3),
+            item(
+                "right line four has enough prose words",
+                314.7,
+                281.4,
+                215.0,
+            ),
+            item("left line six has enough prose words", 36.0, 274.8, 270.2),
+        ];
+
+        for (index, entry) in items.iter_mut().enumerate() {
+            entry.mcid = Some(index as i64);
+        }
+
+        assert!(infer_region_flow(&items, &[], None).is_some());
+    }
+
+    #[test]
+    fn repeated_gutter_accepts_one_line_stagger_between_column_frames() {
+        let mut items = Vec::new();
+        for index in 0..6 {
+            let mut left = item(
+                "left German column line contains prose words",
+                36.0,
+                226.4 - index as f32 * 10.3,
+                263.2,
+            );
+            left.height = 9.0;
+            left.font_size = 9.0;
+            left.mcid = Some(230 + index as i64);
+            let mut right = item(
+                "right German column line contains prose words",
+                314.7,
+                236.5 - index as f32 * 10.3,
+                248.7,
+            );
+            right.height = 9.0;
+            right.font_size = 9.0;
+            right.mcid = Some(165 + index as i64);
+            items.push(left);
+            items.push(right);
+        }
+
+        assert!(infer_region_flow(&items, &[], None).is_some());
     }
 }

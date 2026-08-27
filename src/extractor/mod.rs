@@ -1064,6 +1064,22 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 {
                     break;
                 }
+                // Tagged-content boundaries are structural boundaries. Two
+                // nearby text runs from different MCIDs can sit on the same
+                // baseline at a column gutter; merging them destroys the
+                // evidence the layout pass needs to keep the columns apart.
+                // An MCID identifies one marked-content region. Crossing from
+                // one MCID to another here discards the boundary before layout
+                // can decide whether the regions are adjacent words, duplicate
+                // ActualText, separate columns, or different semantic blocks.
+                // Keep the source evidence separate; line and paragraph
+                // grouping can still join adjacent regions without losing it.
+                let crosses_tagged_region = first.mcid.is_some()
+                    && next.mcid.is_some()
+                    && first.mcid != next.mcid;
+                if crosses_tagged_region {
+                    break;
+                }
                 let gap = next.x - end_x;
                 let x_gap_max = if *preserve_stream_order && is_standalone_bullet_text(&text) {
                     first.font_size * 1.2
@@ -3197,6 +3213,32 @@ mod tests {
             vec!["ROLANDO T. ACOSTA, P.J.", "ANIL C. SINGH"],
             "column gap should keep the two names apart"
         );
+    }
+
+    #[test]
+    fn merge_items_keeps_nearby_tagged_columns_separate() {
+        let mut left = make_merge_item("left column has prose", 36.0, 273.0);
+        left.mcid = Some(185);
+        let mut right = make_merge_item("right column has prose", 314.0, 248.0);
+        right.mcid = Some(126);
+
+        let merged = merge_text_items(vec![left, right]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "left column has prose");
+        assert_eq!(merged[1].text, "right column has prose");
+    }
+
+    #[test]
+    fn merge_items_preserves_every_distinct_tagged_region() {
+        let mut line = make_merge_item("equipment ", 36.0, 52.0);
+        line.mcid = Some(181);
+        let mut repeated_actual_text = make_merge_item("equipment", 88.0, 45.0);
+        repeated_actual_text.mcid = Some(182);
+
+        let merged = merge_text_items(vec![line, repeated_actual_text]);
+        assert_eq!(merged.len(), 2, "layout keeps both marked-content regions as evidence");
+        assert_eq!(merged[0].mcid, Some(181));
+        assert_eq!(merged[1].mcid, Some(182));
     }
 
     #[test]

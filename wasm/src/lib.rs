@@ -1,3 +1,11 @@
+mod allocator;
+
+/// The allocator this module runs on. See `allocator.rs` for why the default
+/// one is not good enough.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::allocator();
+
 use pdf_inspector::{
     LayoutComplexity, MarkdownProfile, PageOcrReasons, PdfOptions, PdfProcessResult, PdfType,
     ProcessMode,
@@ -59,11 +67,106 @@ export interface PdfClassification {
   confidence: number;
 }
 
+export type ItemType = "Text" | "Image" | "Link" | "FormField";
+
+/** A positioned text item extracted from a PDF. */
+export interface TextItem {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  font: string;
+  fontTag: string;
+  fontSize: number;
+  page: number;
+  isBold: boolean;
+  isItalic: boolean;
+  isUnderline: boolean;
+  isStrikeout: boolean;
+  itemType: ItemType;
+  linkUrl?: string;
+  mcid?: number;
+}
+
+export interface PdfRectJs {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PdfLineJs {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface TaggedRoleJs {
+  mcid: number;
+  role: string;
+}
+
+export interface StructuredTableJs {
+  basis: string;
+  columns: number[];
+  rows: number[];
+  cells: string[][];
+  itemIndices: number[];
+}
+
+export interface StructuredParagraphJs {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  itemIndices: number[];
+}
+
+export interface StructuredSpanJs {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikeout: boolean;
+}
+
+export interface StructuredBlockJs {
+  page: number;
+  kind: string;
+  text: string;
+  level?: number;
+  spans: StructuredSpanJs[];
+}
+
+export interface StructuredPageJs {
+  page: number;
+  pageBox?: number[];
+  rotation: number;
+  needsOcr: boolean;
+  ocrReasons: string[];
+  items: TextItem[];
+  rawItems: TextItem[];
+  rects: PdfRectJs[];
+  lines: PdfLineJs[];
+  taggedRoles: TaggedRoleJs[];
+  paragraphs: StructuredParagraphJs[];
+  tables: StructuredTableJs[];
+  blocks: StructuredBlockJs[];
+}
+
+export interface StructuredPagesResultJs {
+  pages: StructuredPageJs[];
+}
+
 export function processPdf(data: Uint8Array, options?: ProcessOptions): PdfProcessResult;
 export function detectPdf(data: Uint8Array, options?: Pick<ProcessOptions, "password">): PdfProcessResult;
 export function classifyPdf(data: Uint8Array): PdfClassification;
 export function extractText(data: Uint8Array): string;
 export function version(): string;
+export function extractStructuredPages(data: Uint8Array, pages?: number[]): StructuredPagesResultJs;
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -284,6 +387,256 @@ pub fn extract_text(data: &[u8]) -> Result<String, JsValue> {
 #[wasm_bindgen(skip_typescript)]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// One positioned text item. Field names and the `itemType` spellings match
+/// the native Node bindings exactly.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmTextItem {
+    text: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    font: String,
+    font_tag: String,
+    font_size: f64,
+    page: u32,
+    is_bold: bool,
+    is_italic: bool,
+    is_underline: bool,
+    is_strikeout: bool,
+    item_type: &'static str,
+    link_url: Option<String>,
+    mcid: Option<i64>,
+}
+
+fn item_type_name(value: &pdf_inspector::types::ItemType) -> (&'static str, Option<String>) {
+    match value {
+        pdf_inspector::types::ItemType::Text => ("Text", None),
+        pdf_inspector::types::ItemType::Image => ("Image", None),
+        pdf_inspector::types::ItemType::Link(url) => ("Link", Some(url.clone())),
+        pdf_inspector::types::ItemType::FormField => ("FormField", None),
+    }
+}
+
+fn to_wasm_text_item(item: pdf_inspector::TextItem) -> WasmTextItem {
+    let (item_type, link_url) = item_type_name(&item.item_type);
+    WasmTextItem {
+        text: item.text,
+        x: item.x as f64,
+        y: item.y as f64,
+        width: item.width as f64,
+        height: item.height as f64,
+        font: item.font,
+        font_tag: item.font_tag,
+        font_size: item.font_size as f64,
+        page: item.page,
+        is_bold: item.is_bold,
+        is_italic: item.is_italic,
+        is_underline: item.is_underline,
+        is_strikeout: item.is_strikeout,
+        item_type,
+        link_url,
+        mcid: item.mcid,
+    }
+}
+
+/// One vector rectangle on a page.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmPdfRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// One vector line on a page.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmPdfLine {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+/// One structure-tree role attached to a marked-content id.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmTaggedRole {
+    mcid: i64,
+    role: String,
+}
+
+/// One detected table.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredTable {
+    basis: String,
+    columns: Vec<f64>,
+    rows: Vec<f64>,
+    cells: Vec<Vec<String>>,
+    item_indices: Vec<u32>,
+}
+
+/// One detected paragraph.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredParagraph {
+    text: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    item_indices: Vec<u32>,
+}
+
+/// One styled span inside a block.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredSpan {
+    text: String,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikeout: bool,
+}
+
+/// One rendered block: the unit Markdown is produced from.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredBlock {
+    page: u32,
+    kind: String,
+    text: String,
+    level: Option<u8>,
+    spans: Vec<WasmStructuredSpan>,
+}
+
+/// One page's structured layout evidence.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredPage {
+    page: u32,
+    page_box: Option<Vec<f64>>,
+    rotation: i32,
+    needs_ocr: bool,
+    ocr_reasons: Vec<String>,
+    items: Vec<WasmTextItem>,
+    raw_items: Vec<WasmTextItem>,
+    rects: Vec<WasmPdfRect>,
+    lines: Vec<WasmPdfLine>,
+    tagged_roles: Vec<WasmTaggedRole>,
+    paragraphs: Vec<WasmStructuredParagraph>,
+    tables: Vec<WasmStructuredTable>,
+    blocks: Vec<WasmStructuredBlock>,
+}
+
+/// The structured layout evidence for every requested page.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmStructuredPagesResult {
+    pages: Vec<WasmStructuredPage>,
+}
+
+/// Extract the same structured layout evidence used to render Markdown.
+///
+/// The result shape is identical to the native Node binding's
+/// `extractStructuredPages`, field for field.
+#[wasm_bindgen(js_name = extractStructuredPages, skip_typescript)]
+pub fn extract_structured_pages(data: &[u8], pages: Option<Vec<u32>>) -> Result<JsValue, JsValue> {
+    initialize();
+    let result = pdf_inspector::extract_structured_pages_mem(data, pages.as_deref())
+        .map_err(|error| js_error("extract_structured_pages", error))?;
+    serialize(&WasmStructuredPagesResult {
+        pages: result
+            .pages
+            .into_iter()
+            .map(|page| WasmStructuredPage {
+                page: page.page,
+                page_box: page
+                    .page_box
+                    .map(|values| values.into_iter().map(f64::from).collect()),
+                rotation: page.rotation,
+                needs_ocr: page.needs_ocr,
+                ocr_reasons: page.ocr_reasons,
+                items: page.items.into_iter().map(to_wasm_text_item).collect(),
+                raw_items: page.raw_items.into_iter().map(to_wasm_text_item).collect(),
+                rects: page
+                    .rects
+                    .into_iter()
+                    .map(|rect| WasmPdfRect {
+                        x: rect.x as f64,
+                        y: rect.y as f64,
+                        width: rect.width as f64,
+                        height: rect.height as f64,
+                    })
+                    .collect(),
+                lines: page
+                    .lines
+                    .into_iter()
+                    .map(|line| WasmPdfLine {
+                        x1: line.x1 as f64,
+                        y1: line.y1 as f64,
+                        x2: line.x2 as f64,
+                        y2: line.y2 as f64,
+                    })
+                    .collect(),
+                tagged_roles: page
+                    .tagged_roles
+                    .into_iter()
+                    .map(|(mcid, role)| WasmTaggedRole { mcid, role })
+                    .collect(),
+                paragraphs: page
+                    .paragraphs
+                    .into_iter()
+                    .map(|paragraph| WasmStructuredParagraph {
+                        text: paragraph.text,
+                        x: paragraph.x as f64,
+                        y: paragraph.y as f64,
+                        width: paragraph.width as f64,
+                        height: paragraph.height as f64,
+                        item_indices: paragraph.item_indices,
+                    })
+                    .collect(),
+                tables: page
+                    .tables
+                    .into_iter()
+                    .map(|table| WasmStructuredTable {
+                        basis: table.basis,
+                        columns: table.columns.into_iter().map(f64::from).collect(),
+                        rows: table.rows.into_iter().map(f64::from).collect(),
+                        cells: table.cells,
+                        item_indices: table.item_indices,
+                    })
+                    .collect(),
+                blocks: page
+                    .blocks
+                    .into_iter()
+                    .map(|block| WasmStructuredBlock {
+                        page: block.page,
+                        kind: block.kind,
+                        text: block.text,
+                        level: block.level,
+                        spans: block
+                            .spans
+                            .into_iter()
+                            .map(|span| WasmStructuredSpan {
+                                text: span.text,
+                                bold: span.bold,
+                                italic: span.italic,
+                                underline: span.underline,
+                                strikeout: span.strikeout,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

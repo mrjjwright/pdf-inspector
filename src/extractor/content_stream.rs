@@ -11,7 +11,7 @@ use crate::types::{ItemType, PageExtraction, PdfLine, PdfRect, TextItem};
 use crate::PdfError;
 use log::trace;
 use lopdf::{Document, Encoding, Object, ObjectId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::fonts::{
     build_font_encodings, build_font_widths, build_type3_scales, compute_string_width_ts,
@@ -137,6 +137,148 @@ fn rise_adjusted(tm: &[f32; 6], rise: f32) -> [f32; 6] {
     ]
 }
 
+#[derive(Clone, Copy, Default)]
+struct FillStateUpdate {
+    alpha: Option<f32>,
+    normal_blend: Option<bool>,
+    no_soft_mask: Option<bool>,
+    overprint: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct FillState {
+    alpha: f32,
+    normal_blend: bool,
+    no_soft_mask: bool,
+    overprint: bool,
+}
+
+impl Default for FillState {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            normal_blend: true,
+            no_soft_mask: true,
+            overprint: false,
+        }
+    }
+}
+
+impl FillState {
+    fn apply(&mut self, update: FillStateUpdate) {
+        if let Some(value) = update.alpha {
+            self.alpha = value;
+        }
+        if let Some(value) = update.normal_blend {
+            self.normal_blend = value;
+        }
+        if let Some(value) = update.no_soft_mask {
+            self.no_soft_mask = value;
+        }
+        if let Some(value) = update.overprint {
+            self.overprint = value;
+        }
+    }
+
+    fn is_opaque_normal_fill(self) -> bool {
+        self.alpha >= 0.999 && self.normal_blend && self.no_soft_mask && !self.overprint
+    }
+}
+
+fn page_fill_states(doc: &Document, page_id: ObjectId) -> HashMap<String, FillStateUpdate> {
+    fn collect(
+        doc: &Document,
+        resources: &lopdf::Dictionary,
+        states: &mut HashMap<String, FillStateUpdate>,
+    ) {
+        let Ok(ext) = resources.get(b"ExtGState") else {
+            return;
+        };
+        let ext = match ext {
+            Object::Dictionary(dict) => Some(dict),
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            _ => None,
+        };
+        let Some(ext) = ext else {
+            return;
+        };
+        for (name, value) in ext.iter() {
+            let dict = match value {
+                Object::Dictionary(dict) => Some(dict),
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                _ => None,
+            };
+            let Some(dict) = dict else {
+                continue;
+            };
+            let alpha = dict.get(b"ca").ok().and_then(get_number);
+            let normal_blend = dict.get(b"BM").ok().map(|blend| match blend {
+                Object::Name(name) => name == b"Normal",
+                Object::Array(values) => values
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                    .is_some_and(|name| name == b"Normal"),
+                _ => false,
+            });
+            let no_soft_mask = dict
+                .get(b"SMask")
+                .ok()
+                .map(|mask| matches!(mask, Object::Name(name) if name == b"None"));
+            let overprint = dict.get(b"op").ok().and_then(|value| match value {
+                Object::Boolean(value) => Some(*value),
+                _ => None,
+            });
+            states.insert(
+                String::from_utf8_lossy(name).into_owned(),
+                FillStateUpdate {
+                    alpha,
+                    normal_blend,
+                    no_soft_mask,
+                    overprint,
+                },
+            );
+        }
+    }
+
+    let mut states = HashMap::new();
+    if let Ok((resources, resource_ids)) = doc.get_page_resources(page_id) {
+        if let Some(resources) = resources {
+            collect(doc, resources, &mut states);
+        }
+        for id in resource_ids {
+            if let Ok(resources) = doc.get_dictionary(id) {
+                collect(doc, resources, &mut states);
+            }
+        }
+    }
+    states
+}
+
+fn mark_text_covered_by_fill(items: &[TextItem], covered: &mut HashSet<usize>, rect: &PdfRect) {
+    let left = rect.x.min(rect.x + rect.width);
+    let right = rect.x.max(rect.x + rect.width);
+    let bottom = rect.y.min(rect.y + rect.height);
+    let top = rect.y.max(rect.y + rect.height);
+    let tolerance = 0.75;
+
+    for (index, item) in items.iter().enumerate() {
+        if !matches!(item.item_type, ItemType::Text) || item.width <= 0.0 || item.height <= 0.0 {
+            continue;
+        }
+        let item_left = item.x.min(item.x + item.width);
+        let item_right = item.x.max(item.x + item.width);
+        let item_bottom = item.y - item.height * 0.25;
+        let item_top = item.y + item.height * 0.75;
+        if left <= item_left + tolerance
+            && right >= item_right - tolerance
+            && bottom <= item_bottom + tolerance
+            && top >= item_top - tolerance
+        {
+            covered.insert(index);
+        }
+    }
+}
+
 /// Returns `(page_extraction, has_gid_fonts, coords_rotated, skipped_invisible)`
 /// where `has_gid_fonts` indicates the page uses fonts with unresolvable
 /// gid-encoded glyphs and `skipped_invisible` reports that invisible (Tr 3)
@@ -162,6 +304,7 @@ pub(crate) fn extract_page_text_items(
     // evidence of logical-order storage.
     let mut rtl_visual_candidates: Vec<usize> = Vec::new();
     let mut rtl_logical_ops: u32 = 0;
+    let mut covered_text_items: HashSet<usize> = HashSet::new();
 
     // Path construction state for m/l/h → S/s line extraction
     let mut path_subpath_start: Option<(f32, f32)> = None;
@@ -249,6 +392,7 @@ pub(crate) fn extract_page_text_items(
 
     // Get XObjects (images) from page resources
     let xobjects = get_page_xobjects(doc, page_id);
+    let fill_states = page_fill_states(doc, page_id);
 
     // Get content
     let content_data = doc
@@ -282,11 +426,13 @@ pub(crate) fn extract_page_text_items(
                                           // so an include_invisible retry is attempted only when it can recover.
     let mut skipped_invisible = false;
     let mut line_width: f32 = 1.0;
+    let mut fill_state = FillState::default();
     #[derive(Clone)]
     struct SavedGraphicsState {
         ctm: [f32; 6],
         text_rendering_mode: i32,
         line_width: f32,
+        fill_state: FillState,
         char_spacing: f32,
         word_spacing: f32,
         text_rise: f32,
@@ -342,6 +488,7 @@ pub(crate) fn extract_page_text_items(
                     ctm,
                     text_rendering_mode,
                     line_width,
+                    fill_state,
                     char_spacing,
                     word_spacing,
                     text_rise,
@@ -356,6 +503,7 @@ pub(crate) fn extract_page_text_items(
                     ctm = saved.ctm;
                     text_rendering_mode = saved.text_rendering_mode;
                     line_width = saved.line_width;
+                    fill_state = saved.fill_state;
                     char_spacing = saved.char_spacing;
                     word_spacing = saved.word_spacing;
                     text_rise = saved.text_rise;
@@ -381,6 +529,18 @@ pub(crate) fn extract_page_text_items(
             "w" => {
                 if let Some(width) = op.operands.first().and_then(get_number) {
                     line_width = width;
+                }
+            }
+            "gs" => {
+                if let Some(name) = op
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                {
+                    if let Some(update) = fill_states.get(&name) {
+                        fill_state.apply(*update);
+                    }
                 }
             }
             "BT" => {
@@ -1250,6 +1410,11 @@ pub(crate) fn extract_page_text_items(
                         page: page_num,
                     });
                 }
+                if fill_state.is_opaque_normal_fill() {
+                    for rect in &pending_re_rects {
+                        mark_text_covered_by_fill(&items, &mut covered_text_items, rect);
+                    }
+                }
                 painted_rects.append(&mut pending_re_rects);
                 pending_subpaths.clear();
                 path_subpath_start = None;
@@ -1298,14 +1463,23 @@ pub(crate) fn extract_page_text_items(
                             let y_dev = min_x * ctm[1] + min_y * ctm[3] + ctm[5];
                             let w_dev = w * ctm[0];
                             let h_dev = h * ctm[3];
-                            fill_rects.push(PdfRect {
+                            let rect = PdfRect {
                                 x: x_dev,
                                 y: y_dev,
                                 width: w_dev,
                                 height: h_dev,
                                 page: page_num,
-                            });
+                            };
+                            if fill_state.is_opaque_normal_fill() {
+                                mark_text_covered_by_fill(&items, &mut covered_text_items, &rect);
+                            }
+                            fill_rects.push(rect);
                         }
+                    }
+                }
+                if fill_state.is_opaque_normal_fill() {
+                    for rect in &pending_re_rects {
+                        mark_text_covered_by_fill(&items, &mut covered_text_items, rect);
                     }
                 }
                 painted_rects.append(&mut pending_re_rects);
@@ -1427,6 +1601,13 @@ pub(crate) fn extract_page_text_items(
     // Reverse visual-order RTL runs while candidate indexes are still valid
     // (merge_text_items below reshapes the item list).
     crate::text_utils::fix_visual_order_rtl(&mut items, &rtl_visual_candidates, rtl_logical_ops);
+    if !covered_text_items.is_empty() {
+        items = items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, item)| (!covered_text_items.contains(&index)).then_some(item))
+            .collect();
+    }
 
     // Detect dominant text rotation and transform coordinates if needed.
     // Some PDFs embed landscape content in portrait pages using a rotated text
@@ -1616,6 +1797,10 @@ mod tests {
             "LastChar" => 255,
             "Widths" => Object::Array(widths),
         });
+        let alpha_state_id = doc.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "ca" => Object::Real(0.5),
+        });
         let content_id = doc.add_object(Object::Stream(Stream::new(
             dictionary! {},
             content.to_vec(),
@@ -1626,6 +1811,9 @@ mod tests {
             "Resources" => dictionary! {
                 "Font" => dictionary! {
                     "F1" => Object::Reference(font_id),
+                },
+                "ExtGState" => dictionary! {
+                    "GSalpha" => Object::Reference(alpha_state_id),
                 },
             },
             "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
@@ -1660,6 +1848,33 @@ mod tests {
         )
         .unwrap();
         items
+    }
+
+    #[test]
+    fn opaque_fill_removes_only_text_painted_under_it() {
+        let items = extract_simple_items(b"BT /F1 12 Tf 1 0 0 1 100 500 Tm (OLD) Tj ET 95 495 80 20 re f BT /F1 12 Tf 1 0 0 1 100 500 Tm (NEW) Tj ET");
+        let text = items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<String>();
+        assert!(!text.contains("OLD"));
+        assert!(text.contains("NEW"));
+    }
+
+    #[test]
+    fn transparent_fill_does_not_remove_text() {
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 1 0 0 1 100 500 Tm (VISIBLE) Tj ET q /GSalpha gs 95 495 80 20 re f Q",
+        );
+        assert!(items.iter().any(|item| item.text.contains("VISIBLE")));
+    }
+
+    #[test]
+    fn partial_fill_does_not_remove_text() {
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 1 0 0 1 100 500 Tm (VISIBLE) Tj ET 95 495 10 20 re f",
+        );
+        assert!(items.iter().any(|item| item.text.contains("VISIBLE")));
     }
 
     #[test]

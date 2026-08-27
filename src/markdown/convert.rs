@@ -98,7 +98,7 @@ impl StructuredBlockCollector {
         }
     }
 
-    fn line(&mut self, kind: &str, text: &str, continue_current: bool) {
+    fn line(&mut self, kind: &str, text: &str, continue_current: bool, page: u32) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -112,13 +112,23 @@ impl StructuredBlockCollector {
             self.break_current();
         }
         let block = self.current.get_or_insert_with(|| StructuredBlock {
+            page,
             kind: kind.to_string(),
             text: String::new(),
+            level: None,
+            spans: Vec::new(),
         });
         if !block.text.is_empty() {
             block.text.push(' ');
         }
         block.text.push_str(text);
+    }
+
+    fn heading(&mut self, text: &str, level: u8, page: u32) {
+        self.line("heading", text, false, page);
+        if let Some(block) = self.current.as_mut() {
+            block.level = Some(level);
+        }
     }
 
     fn positioned(&mut self, blocks: &[StructuredBlock]) {
@@ -1080,7 +1090,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
             output.push_str(trimmed);
             output.push_str("\n\n");
-            structured.line("caption", plain_trimmed, false);
+            structured.line("caption", plain_trimmed, false, line.page);
             structured.break_current();
             continue;
         }
@@ -1205,7 +1215,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 plain_text.clone()
             };
             output.push_str(&format!("{} {}\n\n", prefix, heading_text.trim()));
-            structured.line("heading", plain_trimmed, false);
+            structured.heading(plain_trimmed, level as u8, line.page);
             structured.break_current();
             if is_toc_marker_heading(plain_trimmed) {
                 toc_suppress_page = Some(line.page);
@@ -1232,7 +1242,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
             output.push_str(&format!("- {}", trimmed));
             output.push('\n');
-            structured.line("listItem", plain_trimmed, false);
+            structured.line("listItem", plain_trimmed, false, line.page);
             in_list = true;
             last_list_x = line.items.first().map(|i| i.x);
             continue;
@@ -1248,7 +1258,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             let formatted = format_list_item(trimmed);
             output.push_str(&formatted);
             output.push('\n');
-            structured.line("listItem", plain_trimmed, false);
+            structured.line("listItem", plain_trimmed, false, line.page);
             in_list = true;
             last_list_x = line.items.first().map(|i| i.x);
             continue;
@@ -1276,7 +1286,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 }
                 output.push_str(trimmed);
                 output.push('\n');
-                structured.line("listItem", plain_trimmed, true);
+                structured.line("listItem", plain_trimmed, true, line.page);
                 continue;
             } else {
                 in_list = false;
@@ -1295,7 +1305,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
                 paragraph_in_wrapped_bold_run = false;
             }
             output.push_str(&format!("> {}\n", trimmed));
-            structured.line("blockQuote", plain_trimmed, false);
+            structured.line("blockQuote", plain_trimmed, false, line.page);
             structured.break_current();
             continue;
         }
@@ -1310,7 +1320,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             in_code_block = true;
             pending_code.push_str(plain_trimmed);
             pending_code.push('\n');
-            structured.line("code", plain_trimmed, in_code_block);
+            structured.line("code", plain_trimmed, in_code_block, line.page);
             continue;
         }
 
@@ -1324,7 +1334,7 @@ pub(super) fn to_markdown_from_lines_with_tables_and_images(
             }
         }
         output.push_str(trimmed);
-        structured.line("paragraph", plain_trimmed, in_paragraph);
+        structured.line("paragraph", plain_trimmed, in_paragraph, line.page);
         paragraph_in_wrapped_bold_run = if in_paragraph {
             paragraph_in_wrapped_bold_run || line_in_wrapped_bold_run
         } else {
@@ -2441,12 +2451,18 @@ mod tests {
             layout.blocks,
             vec![
                 StructuredBlock {
+                    page: 1,
                     kind: "paragraph".into(),
-                    text: "Gas limits".into()
+                    text: "Gas limits".into(),
+                    level: None,
+                    spans: Vec::new(),
                 },
                 StructuredBlock {
+                    page: 1,
                     kind: "paragraph".into(),
                     text: "Carbon dioxide CO₂ remains intact. The oxygen value is 0.5% O₂.".into(),
+                    level: None,
+                    spans: Vec::new(),
                 },
             ]
         );

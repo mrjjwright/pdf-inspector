@@ -2091,6 +2091,10 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
             .cloned()
             .collect();
         let columns = detect_columns(&page_items, page, false);
+        let columns = match repeated_parallel_text_regions(&page_items) {
+            Some(repeated) if repeated.len() > columns.len() => repeated,
+            _ => columns,
+        };
         // A hanging list creates several strong left edges: bullet, first-line
         // text, and wrapped-line text. Those are indents within one reading
         // flow, not page columns. When repeated bullets share one x position
@@ -2186,6 +2190,94 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
     }
 
     result
+}
+
+/// Recover compact side-by-side cards whose columns contain too few lines for
+/// the page-wide projection detector. Repeated left edges must form at least
+/// two vertically overlapping regions, so ordinary paragraph indents do not
+/// become columns.
+fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
+    const X_TOLERANCE: f32 = 18.0;
+    const MIN_SEPARATION: f32 = 70.0;
+    let mut clusters: Vec<Vec<&TextItem>> = Vec::new();
+    let mut ordered: Vec<&TextItem> = items
+        .iter()
+        .filter(|item| !item.text.trim().is_empty())
+        .collect();
+    ordered.sort_by(|left, right| left.x.total_cmp(&right.x));
+    for item in ordered {
+        if let Some(cluster) = clusters.iter_mut().find(|cluster| {
+            let anchor = cluster.iter().map(|member| member.x).sum::<f32>() / cluster.len() as f32;
+            (item.x - anchor).abs() <= X_TOLERANCE
+        }) {
+            cluster.push(item);
+        } else {
+            clusters.push(vec![item]);
+        }
+    }
+    clusters.retain(|cluster| cluster.len() >= 2);
+    if clusters.len() < 2 {
+        return None;
+    }
+    clusters.sort_by(|left, right| left[0].x.total_cmp(&right[0].x));
+    let anchors: Vec<f32> = clusters
+        .iter()
+        .map(|cluster| cluster.iter().map(|item| item.x).sum::<f32>() / cluster.len() as f32)
+        .collect();
+    if anchors
+        .windows(2)
+        .any(|pair| pair[1] - pair[0] < MIN_SEPARATION)
+    {
+        return None;
+    }
+    let ranges: Vec<(f32, f32)> = clusters
+        .iter()
+        .map(|cluster| {
+            (
+                cluster.iter().map(|item| item.y).fold(f32::MAX, f32::min),
+                cluster.iter().map(|item| item.y).fold(f32::MIN, f32::max),
+            )
+        })
+        .collect();
+    let common_bottom = ranges.iter().map(|range| range.0).fold(f32::MIN, f32::max);
+    let common_top = ranges.iter().map(|range| range.1).fold(f32::MAX, f32::min);
+    if common_top < common_bottom {
+        return None;
+    }
+    let page_left = items.iter().map(|item| item.x).fold(f32::MAX, f32::min);
+    let page_right = items
+        .iter()
+        .map(|item| item.x + effective_width(item))
+        .fold(f32::MIN, f32::max);
+    let splits: Vec<f32> = clusters
+        .windows(2)
+        .map(|pair| {
+            let left_right = pair[0]
+                .iter()
+                .map(|item| item.x + effective_width(item))
+                .fold(f32::MIN, f32::max);
+            let right_left = pair[1].iter().map(|item| item.x).fold(f32::MAX, f32::min);
+            (left_right + right_left) / 2.0
+        })
+        .collect();
+    Some(
+        anchors
+            .iter()
+            .enumerate()
+            .map(|(index, _anchor)| ColumnRegion {
+                x_min: if index == 0 {
+                    page_left
+                } else {
+                    splits[index - 1]
+                },
+                x_max: if index + 1 == anchors.len() {
+                    page_right
+                } else {
+                    splits[index]
+                },
+            })
+            .collect(),
+    )
 }
 
 /// Group text items into lines, using pre-computed per-page adaptive thresholds
@@ -2342,18 +2434,18 @@ fn group_into_lines_with_thresholds_and_regions_impl(
         // Image-backed region graphs recover local/asymmetric column flows
         // that a whole-page projection cannot represent. Charts already have
         // their own positioned-region ordering and therefore stay on that path.
-        if !chart_regions.contains_key(&page) {
+        if !chart_regions
+            .get(&page)
+            .is_some_and(|regions| !regions.is_empty())
+        {
             let preliminary_columns =
                 detect_columns(column_detection_items, page, table_pages.contains(&page));
             let detected_split =
                 (preliminary_columns.len() == 2).then(|| preliminary_columns[0].x_max);
-            if let Some(band) = image_regions.get(&page).and_then(|regions| {
-                super::reading_order::infer_image_anchored_flow(
-                    &page_items,
-                    regions,
-                    detected_split,
-                )
-            }) {
+            let regions = image_regions.get(&page).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(band) =
+                super::reading_order::infer_region_flow(&page_items, regions, detected_split)
+            {
                 debug!(
                     "page {}: image-anchored region graph split={:.1} y=[{:.1}..{:.1}]",
                     page, band.split_x, band.y_bottom, band.y_top

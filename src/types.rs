@@ -105,7 +105,7 @@ pub struct StructuredTable {
     pub item_indices: Vec<u32>,
 }
 
-/// One paragraph inferred from positioned text items by the Markdown layout pipeline.
+/// One paragraph inferred from positioned text items by the canonical layout pipeline.
 #[derive(Debug, Clone)]
 pub struct StructuredParagraph {
     pub text: String,
@@ -119,11 +119,24 @@ pub struct StructuredParagraph {
 }
 
 /// One semantic block emitted by the canonical PDF layout pass.
-/// Markdown renders these blocks; content consumers use their plain text.
+/// Renderers and content consumers both use this structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredBlock {
+    /// 1-indexed source page.
+    pub page: u32,
     pub kind: String,
     pub text: String,
+    pub level: Option<u8>,
+    pub spans: Vec<StructuredSpan>,
 }
 
 /// Stable, pre-Markdown evidence for one PDF page.
@@ -136,7 +149,7 @@ pub struct StructuredPage {
     pub rotation: i32,
     pub needs_ocr: bool,
     pub ocr_reasons: Vec<String>,
-    /// Semantic text items after the same merge pass used by Markdown.
+    /// Semantic text items after the canonical layout merge pass.
     /// Paragraph and table item indices address this array.
     pub items: Vec<TextItem>,
     /// Unmerged text-showing operands for native layout and provenance work.

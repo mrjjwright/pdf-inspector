@@ -38,6 +38,7 @@ pub mod glyph_names;
 pub mod markdown;
 pub mod process_mode;
 pub mod structure_tree;
+mod structured;
 pub mod tables;
 mod text_quality;
 pub mod text_utils;
@@ -59,8 +60,8 @@ pub use markdown::{
 };
 pub use process_mode::ProcessMode;
 pub use types::{
-    LayoutComplexity, PdfLine, PdfRect, StructuredBlock, StructuredPage,
-    StructuredPagesResult, StructuredParagraph, StructuredTable, TextItem,
+    LayoutComplexity, PdfLine, PdfRect, StructuredBlock, StructuredPage, StructuredPagesResult,
+    StructuredParagraph, StructuredSpan, StructuredTable, TextItem,
 };
 
 use lopdf::Document;
@@ -472,7 +473,7 @@ pub fn extract_pages_markdown_mem(
     buffer: &[u8],
     pages: Option<&[u32]>,
 ) -> Result<PagesExtractionResult, PdfError> {
-    extract_pages_markdown_mem_impl(
+    extract_pages_layout_mem_impl(
         buffer,
         pages,
         None,
@@ -490,7 +491,7 @@ pub(crate) fn extract_pages_markdown_mem_for_ocr(
     password: Option<&str>,
     markdown_options: &MarkdownOptions,
 ) -> Result<InternalPagesExtraction, PdfError> {
-    extract_pages_markdown_mem_impl(
+    extract_pages_layout_mem_impl(
         buffer,
         pages,
         password,
@@ -500,7 +501,7 @@ pub(crate) fn extract_pages_markdown_mem_for_ocr(
     )
 }
 
-fn extract_pages_markdown_mem_impl(
+fn extract_pages_layout_mem_impl(
     buffer: &[u8],
     pages: Option<&[u32]>,
     password: Option<&str>,
@@ -623,12 +624,6 @@ fn extract_pages_markdown_mem_impl(
         let page_lines: Vec<PdfLine> = all_lines
             .iter()
             .filter(|line| line.page == page_1idx)
-            .cloned()
-            .collect();
-
-        let page_lines: Vec<types::PdfLine> = all_lines
-            .iter()
-            .filter(|l| l.page == page_1idx)
             .cloned()
             .collect();
 
@@ -920,10 +915,10 @@ pub fn extract_structured_pages_mem(
     validate_pdf_bytes(buffer)?;
     let (doc, page_count) = load_document_from_mem(buffer)?;
     let font_cmaps = FontCMaps::from_doc(&doc);
-    let ((all_items, all_rects, all_lines), _, _) =
+    let ((all_items, all_rects, all_lines), page_thresholds, gid_pages) =
         extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
     let raw_items = all_items.clone();
-    let markdown_result = extract_pages_markdown_mem(buffer, pages)?;
+    let text_quality = analyze_text_quality(&all_items);
     let page_ids = doc.get_pages();
     let struct_tree = structure_tree::StructTree::from_doc(&doc);
     let roles = struct_tree
@@ -934,17 +929,47 @@ pub fn extract_structured_pages_mem(
         .as_ref()
         .map(|tree| tree.extract_tables(&page_ids))
         .unwrap_or_default();
+    let FolioFilteredItems {
+        items: layout_items,
+        removal_mask,
+        removed_pages,
+        ..
+    } = select_items_with_document_folio_context(all_items.clone(), page_count, None);
+    let chart_regions = markdown::chart_regions_by_page(&layout_items, &all_rects, &all_lines);
+    let layout = markdown::layout_from_items_with_rects_and_lines(
+        layout_items,
+        MarkdownOptions::default(),
+        &all_rects,
+        &all_lines,
+        markdown::MarkdownDocumentContext {
+            page_thresholds: &page_thresholds,
+            struct_roles: Some(&roles),
+            struct_tables: &struct_tables,
+            page_count,
+            prefiltered_page_number_pages: Some(&removed_pages),
+            prefiltered_page_number_mask: Some(removal_mask.as_slice()),
+            precomputed_chart_regions: Some(&chart_regions),
+        },
+    );
+    let mut layout_blocks: std::collections::HashMap<u32, Vec<StructuredBlock>> =
+        std::collections::HashMap::new();
+    for block in layout.blocks {
+        layout_blocks.entry(block.page).or_default().push(block);
+    }
 
-    let mut result = Vec::with_capacity(markdown_result.pages.len());
-    for page_result in markdown_result.pages {
-        let page_1idx = page_result.page + 1;
+    let requested_pages: Vec<u32> = pages
+        .map(|selected| selected.to_vec())
+        .unwrap_or_else(|| (0..page_count).collect());
+    let mut result = Vec::with_capacity(requested_pages.len());
+    for page_0idx in requested_pages {
+        let page_1idx = page_0idx + 1;
         if page_1idx > page_count {
             result.push(StructuredPage {
-                page: page_result.page,
+                page: page_0idx,
                 page_box: None,
                 rotation: 0,
-                needs_ocr: page_result.needs_ocr,
-                ocr_reasons: page_result.ocr_reason.into_iter().collect(),
+                needs_ocr: false,
+                ocr_reasons: Vec::new(),
                 items: Vec::new(),
                 raw_items: Vec::new(),
                 rects: Vec::new(),
@@ -984,8 +1009,7 @@ pub fn extract_structured_pages_mem(
         let tagged = tables::detect_tables_from_struct_tree(&items, &struct_tables, page_1idx);
         let (rect_detected, _) = tables::detect_tables_from_rects(&items, &rects, page_1idx);
         let line_detected = tables::detect_tables_from_lines(&items, &lines, page_1idx);
-        let base_size =
-            markdown::analysis::calculate_font_stats_from_items(&items).most_common_size;
+        let base_size = structured::common_font_size(&items);
         let heuristic = tables::detect_tables_with_page_width(
             &items,
             base_size,
@@ -1039,15 +1063,31 @@ pub fn extract_structured_pages_mem(
             .iter()
             .flat_map(|table| table.item_indices.iter().copied())
             .collect();
-        let paragraphs =
-            markdown::infer_structured_paragraphs_excluding(&items, &table_item_indices);
+        let paragraphs = structured::paragraphs_excluding(&items, &table_item_indices);
+        let mut blocks = layout_blocks.get(&page_1idx).cloned().unwrap_or_default();
+        structured::enrich_block_spans(&mut blocks, &items);
+        let mut ocr_reasons = text_quality
+            .reasons_by_page
+            .get(&page_1idx)
+            .cloned()
+            .unwrap_or_default();
+        if gid_pages.contains(&page_1idx)
+            && !ocr_reasons
+                .iter()
+                .any(|reason| reason == OCR_REASON_SUSPECTED_GARBLED_TEXT)
+        {
+            ocr_reasons.push(OCR_REASON_SUSPECTED_GARBLED_TEXT.to_string());
+        }
+        let needs_ocr = items.is_empty()
+            || text_quality.pages_needing_ocr.contains(&page_1idx)
+            || gid_pages.contains(&page_1idx);
 
         result.push(StructuredPage {
-            page: page_result.page,
+            page: page_0idx,
             page_box,
             rotation,
-            needs_ocr: page_result.needs_ocr,
-            ocr_reasons: page_result.ocr_reason.into_iter().collect(),
+            needs_ocr,
+            ocr_reasons,
             items,
             raw_items: page_raw_items,
             rects,
@@ -1055,7 +1095,7 @@ pub fn extract_structured_pages_mem(
             tagged_roles,
             paragraphs,
             tables,
-            blocks: page_result.blocks,
+            blocks,
         });
     }
 
@@ -1063,7 +1103,7 @@ pub fn extract_structured_pages_mem(
 }
 
 fn structured_table_is_useful(table: &tables::Table, basis: &str) -> bool {
-    if markdown::is_parallel_prose_table(table) {
+    if basis == "heuristic" && structured::is_parallel_prose_table(table) {
         return false;
     }
     let cell_count = table.rows.len() * table.columns.len();
