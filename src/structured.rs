@@ -6,7 +6,86 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::extractor::group_into_paragraph_flows_preserving_all_text;
-use crate::types::{StructuredBlock, StructuredParagraph, StructuredSpan, TextItem};
+use crate::types::{
+    StructuredBlock, StructuredParagraph, StructuredSpan, StructuredTable, TextItem,
+};
+
+/// Build the canonical semantic blocks directly from native structured evidence.
+/// Renderers consume these blocks; this layer never consumes renderer output.
+pub(crate) fn blocks_from_evidence(
+    page: u32,
+    items: &[TextItem],
+    tagged_roles: &[(i64, String)],
+    paragraphs: &[StructuredParagraph],
+    tables: &[StructuredTable],
+) -> Vec<StructuredBlock> {
+    let mut blocks = Vec::new();
+
+    for paragraph in paragraphs {
+        let source: Vec<&TextItem> = paragraph
+            .item_indices
+            .iter()
+            .filter_map(|index| items.get(*index as usize))
+            .collect();
+        let heading_level = source
+            .iter()
+            .filter_map(|item| item.mcid)
+            .filter_map(|mcid| {
+                tagged_roles
+                    .iter()
+                    .find(|(candidate, _)| *candidate == mcid)
+            })
+            .find_map(|(_, role)| {
+                let normalized = role.trim_matches('"').to_ascii_uppercase();
+                normalized
+                    .strip_prefix('H')
+                    .and_then(|level| level.parse::<u8>().ok())
+                    .filter(|level| (1..=6).contains(level))
+            });
+        let is_list = paragraph
+            .text
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|character| matches!(character, '•' | '●' | '▪'));
+        let is_heading = !is_list && heading_level.is_some();
+        let kind = if is_list {
+            "list"
+        } else if is_heading {
+            "heading"
+        } else {
+            "paragraph"
+        };
+        blocks.push(StructuredBlock {
+            page,
+            kind: kind.to_string(),
+            text: paragraph.text.clone(),
+            level: heading_level,
+            spans: Vec::new(),
+        });
+    }
+
+    for table in tables {
+        blocks.extend(table.cells.iter().filter_map(|row| {
+            let text = row
+                .iter()
+                .map(|cell| cell.trim())
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            (!text.is_empty()).then(|| StructuredBlock {
+                page,
+                kind: "tableRow".to_string(),
+                text,
+                level: None,
+                spans: Vec::new(),
+            })
+        }));
+    }
+
+    enrich_block_spans(&mut blocks, items);
+    blocks
+}
 
 pub(crate) fn enrich_block_spans(blocks: &mut [StructuredBlock], items: &[TextItem]) {
     for block in blocks {
@@ -308,5 +387,36 @@ mod tests {
                 "Software body"
             ]
         );
+    }
+
+    #[test]
+    fn canonical_blocks_preserve_separate_column_paragraphs() {
+        let items = vec![
+            item("Left column paragraph", 36.0, 340.0, 10.0),
+            item("Right column paragraph", 315.0, 334.5, 10.0),
+        ];
+        let paragraphs = vec![
+            StructuredParagraph {
+                text: "Left column paragraph".into(),
+                x: 36.0,
+                y: 340.0,
+                width: 100.0,
+                height: 10.0,
+                item_indices: vec![0],
+            },
+            StructuredParagraph {
+                text: "Right column paragraph".into(),
+                x: 315.0,
+                y: 334.5,
+                width: 100.0,
+                height: 10.0,
+                item_indices: vec![1],
+            },
+        ];
+
+        let blocks = blocks_from_evidence(1, &items, &[], &paragraphs, &[]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "Left column paragraph");
+        assert_eq!(blocks[1].text, "Right column paragraph");
     }
 }

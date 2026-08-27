@@ -915,7 +915,7 @@ pub fn extract_structured_pages_mem(
     validate_pdf_bytes(buffer)?;
     let (doc, page_count) = load_document_from_mem(buffer)?;
     let font_cmaps = FontCMaps::from_doc(&doc);
-    let ((all_items, all_rects, all_lines), page_thresholds, gid_pages) =
+    let ((all_items, all_rects, all_lines), _page_thresholds, gid_pages) =
         extractor::extract_positioned_text_from_doc(&doc, &font_cmaps, None)?;
     let raw_items = all_items.clone();
     let text_quality = analyze_text_quality(&all_items);
@@ -930,32 +930,9 @@ pub fn extract_structured_pages_mem(
         .map(|tree| tree.extract_tables(&page_ids))
         .unwrap_or_default();
     let FolioFilteredItems {
-        items: layout_items,
-        removal_mask,
-        removed_pages,
+        items: canonical_items,
         ..
-    } = select_items_with_document_folio_context(all_items.clone(), page_count, None);
-    let chart_regions = markdown::chart_regions_by_page(&layout_items, &all_rects, &all_lines);
-    let layout = markdown::layout_from_items_with_rects_and_lines(
-        layout_items,
-        MarkdownOptions::default(),
-        &all_rects,
-        &all_lines,
-        markdown::MarkdownDocumentContext {
-            page_thresholds: &page_thresholds,
-            struct_roles: Some(&roles),
-            struct_tables: &struct_tables,
-            page_count,
-            prefiltered_page_number_pages: Some(&removed_pages),
-            prefiltered_page_number_mask: Some(removal_mask.as_slice()),
-            precomputed_chart_regions: Some(&chart_regions),
-        },
-    );
-    let mut layout_blocks: std::collections::HashMap<u32, Vec<StructuredBlock>> =
-        std::collections::HashMap::new();
-    for block in layout.blocks {
-        layout_blocks.entry(block.page).or_default().push(block);
-    }
+    } = select_items_with_document_folio_context(all_items, page_count, None);
 
     let requested_pages: Vec<u32> = pages
         .map(|selected| selected.to_vec())
@@ -982,7 +959,7 @@ pub fn extract_structured_pages_mem(
             continue;
         }
 
-        let items: Vec<TextItem> = all_items
+        let items: Vec<TextItem> = canonical_items
             .iter()
             .filter(|item| item.page == page_1idx)
             .cloned()
@@ -1064,8 +1041,13 @@ pub fn extract_structured_pages_mem(
             .flat_map(|table| table.item_indices.iter().copied())
             .collect();
         let paragraphs = structured::paragraphs_excluding(&items, &table_item_indices);
-        let mut blocks = layout_blocks.get(&page_1idx).cloned().unwrap_or_default();
-        structured::enrich_block_spans(&mut blocks, &items);
+        let blocks = structured::blocks_from_evidence(
+            page_1idx,
+            &items,
+            &tagged_roles,
+            &paragraphs,
+            &tables,
+        );
         let mut ocr_reasons = text_quality
             .reasons_by_page
             .get(&page_1idx)

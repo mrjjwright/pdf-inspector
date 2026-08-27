@@ -259,11 +259,6 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
         .filter(|left| left.x + effective_width(left) / 2.0 < page_mid)
         .flat_map(|left| {
             items.iter().filter_map(move |right| {
-                // Independent column frames need not share baselines. Accept
-                // a stagger up to one body line, derived from the glyph boxes,
-                // while the stable gutter and repeated-run gates below provide
-                // the column evidence. A fixed row tolerance handled one
-                // language of the same brochure and missed another.
                 let baseline_stagger = left.height.max(right.height) * 1.25;
                 if right.x + effective_width(right) / 2.0 < page_mid
                     || (left.y - right.y).abs() > baseline_stagger
@@ -283,10 +278,7 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
                 {
                     return None;
                 }
-                Some((
-                    (left.x + effective_width(left) + right.x) / 2.0,
-                    (left.y + right.y) / 2.0,
-                ))
+                Some(((left.x + effective_width(left) + right.x) / 2.0, (left.y + right.y) / 2.0))
             })
         })
         .collect();
@@ -294,10 +286,6 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
         return None;
     }
     candidates.sort_by(|left, right| right.1.total_cmp(&left.1));
-
-    // A page may contain a short local two-column section between spanning
-    // headings or prose. Keep vertically adjacent rows together instead of
-    // asking a whole-page histogram to explain both layouts at once.
     let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
     for candidate in candidates {
         if let Some(run) = runs.last_mut().filter(|run| {
@@ -316,26 +304,9 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
         return None;
     }
     let split_x = run.iter().map(|entry| entry.0).sum::<f32>() / run.len() as f32;
-    let y_top = run
-        .iter()
-        .map(|entry| entry.1)
-        .fold(f32::NEG_INFINITY, f32::max)
-        + 12.0;
-    let y_bottom = run
-        .iter()
-        .map(|entry| entry.1)
-        .fold(f32::INFINITY, f32::min)
-        - 12.0;
-
-    // Table items have already been removed before this reading-order pass.
-    // Repeated prose on both sides of one stable gutter is therefore direct
-    // column evidence; requiring a full-width text item would miss layouts
-    // whose spanning heading is visually short.
-    Some(ColumnFlowBand {
-        split_x,
-        y_bottom,
-        y_top,
-    })
+    let y_top = run.iter().map(|entry| entry.1).fold(f32::NEG_INFINITY, f32::max) + 12.0;
+    let y_bottom = run.iter().map(|entry| entry.1).fold(f32::INFINITY, f32::min) - 12.0;
+    Some(ColumnFlowBand { split_x, y_bottom, y_top })
 }
 
 fn paired_column_images(

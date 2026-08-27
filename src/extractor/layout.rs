@@ -2192,10 +2192,6 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
     result
 }
 
-/// Recover compact side-by-side cards whose columns contain too few lines for
-/// the page-wide projection detector. Repeated left edges must form at least
-/// two vertically overlapping regions, so ordinary paragraph indents do not
-/// become columns.
 fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
     const X_TOLERANCE: f32 = 18.0;
     const MIN_SEPARATION: f32 = 70.0;
@@ -2264,7 +2260,7 @@ fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion
         anchors
             .iter()
             .enumerate()
-            .map(|(index, _anchor)| ColumnRegion {
+            .map(|(index, _)| ColumnRegion {
                 x_min: if index == 0 {
                     page_left
                 } else {
@@ -4133,6 +4129,53 @@ mod tests {
         assert_eq!(flows.len(), 1, "hanging indents are one reading flow");
         assert_eq!(text[0], "• Either conducted directly via a connecting cable to a dedicated central measurement unit");
         assert_eq!(text[4], "• Or amplified, corrected for temperature, linearised, and converted to a 4-20 ma signal");
+    }
+
+    #[test]
+    fn paragraph_flows_do_not_join_staggered_text_from_opposite_columns() {
+        let mut items = vec![
+            make_item(
+                1,
+                36.0,
+                380.0,
+                "Full width section heading across both columns",
+            ),
+            make_item(
+                1,
+                36.0,
+                120.0,
+                "Full width section footer across both columns",
+            ),
+        ];
+        items[0].width = 525.0;
+        items[1].width = 525.0;
+        for index in 0..10 {
+            items.push(make_item(
+                1,
+                36.0,
+                340.0 - index as f32 * 14.0,
+                &format!("LEFT-{index}: independent paragraph text"),
+            ));
+            items.push(make_item(
+                1,
+                315.0,
+                334.5 - index as f32 * 14.0,
+                &format!("RIGHT-{index}: separate paragraph text"),
+            ));
+        }
+
+        let flows = group_into_paragraph_flows_preserving_all_text(items);
+        for flow in flows {
+            let text = flow
+                .iter()
+                .map(TextLine::text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !(text.contains("LEFT-") && text.contains("RIGHT-")),
+                "one paragraph flow joined opposite columns: {text}"
+            );
+        }
     }
 
     #[test]

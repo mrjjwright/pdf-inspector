@@ -1074,9 +1074,8 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
                 // ActualText, separate columns, or different semantic blocks.
                 // Keep the source evidence separate; line and paragraph
                 // grouping can still join adjacent regions without losing it.
-                let crosses_tagged_region = first.mcid.is_some()
-                    && next.mcid.is_some()
-                    && first.mcid != next.mcid;
+                let crosses_tagged_region =
+                    first.mcid.is_some() && next.mcid.is_some() && first.mcid != next.mcid;
                 if crosses_tagged_region {
                     break;
                 }
@@ -3236,7 +3235,11 @@ mod tests {
         repeated_actual_text.mcid = Some(182);
 
         let merged = merge_text_items(vec![line, repeated_actual_text]);
-        assert_eq!(merged.len(), 2, "layout keeps both marked-content regions as evidence");
+        assert_eq!(
+            merged.len(),
+            2,
+            "layout keeps both marked-content regions as evidence"
+        );
         assert_eq!(merged[0].mcid, Some(181));
         assert_eq!(merged[1].mcid, Some(182));
     }
