@@ -1761,12 +1761,29 @@ pub(crate) fn assign_items_to_grid(
                         })
                 });
             }
-            let text = col_items
+            let positioned: Vec<&TextItem> = col_items.iter().map(|(_, item)| *item).collect();
+            let largest_font = positioned
                 .iter()
-                .map(|(_, item)| item.text.trim())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+                .map(|item| item.font_size)
+                .fold(0.0, f32::max);
+            let has_numeric_script = positioned.iter().any(|item| {
+                item.font_size < largest_font * 0.85
+                    && item
+                        .text
+                        .trim()
+                        .chars()
+                        .all(|character| character.is_ascii_digit())
+            });
+            let text = if has_numeric_script {
+                crate::tables::grid::join_cell_items(&positioned)
+            } else {
+                positioned
+                    .iter()
+                    .map(|item| item.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
             let text = remove_inner_delimiter_spaces(&text);
             row_cells.push(text);
         }

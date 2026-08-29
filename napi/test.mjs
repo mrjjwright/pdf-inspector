@@ -145,6 +145,18 @@ assert.ok(structured.pages[0].paragraphs[0].itemIndices.length > 0);
 assert.ok(structured.pages[0].tables.length > 0);
 assert.ok(structured.pages[0].tables[0].itemIndices.length > 0);
 assert.ok('mcid' in structured.pages[0].items[0]);
+for (const page of structured.pages) {
+  for (const table of page.tables) {
+    for (const row of table.cells) {
+      const expected = row.map((cell) => cell.trim()).filter(Boolean).join('\t')
+      if (!expected) continue
+      assert.ok(
+        page.blocks.some((block) => block.kind === 'tableRow' && block.text === expected),
+        `table row must be a canonical block without presentation pipes: ${expected}`,
+      )
+    }
+  }
+}
 console.log('  extractStructuredPages: OK');
 
 // --- extractTextInRegions ---

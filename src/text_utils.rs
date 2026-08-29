@@ -184,6 +184,27 @@ pub(crate) fn sort_rtl_cell_items<T>(
     }
 }
 
+/// Sort a left-to-right table cell in visual line order. PDF subscripts and
+/// superscripts use a shifted baseline, so nearby baselines must be treated as
+/// one line before sorting by X.
+pub(crate) fn sort_ltr_cell_items<T>(
+    items: &mut [T],
+    x_of: impl Fn(&T) -> f32,
+    y_of: impl Fn(&T) -> f32,
+) {
+    items.sort_by(|a, b| y_of(b).total_cmp(&y_of(a)));
+    let mut start = 0;
+    while start < items.len() {
+        let y0 = y_of(&items[start]);
+        let mut end = start + 1;
+        while end < items.len() && (y_of(&items[end]) - y0).abs() <= 2.0 {
+            end += 1;
+        }
+        items[start..end].sort_by(|a, b| x_of(a).total_cmp(&x_of(b)));
+        start = end;
+    }
+}
+
 pub(crate) fn sort_line_items(items: &mut [TextItem]) {
     let rtl = is_rtl_text(items.iter().map(|i| &i.text));
     if rtl {

@@ -761,6 +761,62 @@ fn should_preserve_overlapping_stream_order(group: &[&TextItem]) -> bool {
     saw_backtrack
 }
 
+fn recover_overlaid_list_prefix(group: &mut Vec<&TextItem>) -> bool {
+    let Some(bullet_index) = group
+        .iter()
+        .position(|item| is_standalone_bullet_text(&item.text))
+    else {
+        return false;
+    };
+    let bullet = group[bullet_index];
+    for body_index in bullet_index + 1..group.len() {
+        let body = group[body_index];
+        if body.x > bullet.x + body.font_size * 0.5 {
+            continue;
+        }
+        let body_starts_with_digit =
+            first_text_char(&body.text).is_some_and(|ch| ch.is_ascii_digit());
+        if body_starts_with_digit {
+            let prefix_index = (body_index + 1..group.len()).find(|index| {
+                let prefix = group[*index];
+                let trimmed = prefix.text.trim();
+                (1..=4).contains(&trimmed.len())
+                    && trimmed.chars().all(|ch| ch.is_ascii_digit())
+                    && prefix.x > body.x
+                    && prefix.x <= body.x + body.font_size * 4.0
+                    && prefix.x + effective_merge_width(prefix)
+                        < body.x + effective_merge_width(body)
+            });
+            if let Some(prefix_index) = prefix_index {
+                let prefix = group.remove(prefix_index);
+                group.insert(body_index, prefix);
+                return true;
+            }
+        }
+        if !first_text_char(&body.text).is_some_and(char::is_lowercase)
+            || !has_phrase_continuation_shape(&body.text)
+        {
+            continue;
+        }
+        let prefix_index = (body_index + 1..group.len()).find(|index| {
+            let prefix = group[*index];
+            let character_count = prefix.text.trim().chars().count();
+            (1..=12).contains(&character_count)
+                && first_text_char(&prefix.text).is_some_and(char::is_uppercase)
+                && prefix.x > body.x
+                && prefix.x <= body.x + body.font_size * 4.0
+                && prefix.x + effective_merge_width(prefix) < body.x + effective_merge_width(body)
+        });
+        let Some(prefix_index) = prefix_index else {
+            continue;
+        };
+        let prefix = group.remove(prefix_index);
+        group.insert(body_index, prefix);
+        return true;
+    }
+    false
+}
+
 /// Detect a tracked (letter-spaced) run of single-glyph items and derive its
 /// run-local space floor.
 ///
@@ -1003,7 +1059,9 @@ pub(crate) fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
     // content stream intentionally backtracks to overlay ActualText fragments.
     for (page, y, mut group) in line_groups {
         let rtl = is_rtl_text(group.iter().map(|i| &i.text));
-        let preserve_stream_order = !rtl && should_preserve_overlapping_stream_order(&group);
+        let recovered_list_prefix = !rtl && recover_overlaid_list_prefix(&mut group);
+        let preserve_stream_order =
+            !rtl && (recovered_list_prefix || should_preserve_overlapping_stream_order(&group));
         if rtl {
             group.sort_by(|a, b| b.x.total_cmp(&a.x));
             // Embedded LTR phrases must recover screen order before merging
@@ -1621,6 +1679,43 @@ mod tests {
 
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "• The MSA LoS project");
+    }
+
+    #[test]
+    fn merge_items_recovers_overlaid_list_prefix_before_lowercase_body() {
+        let mut bullet = make_merge_item("•", 40.0, 9.0);
+        bullet.font_size = 9.0;
+        let mut body = make_merge_item(
+            "est and Calibration solution for the instrument",
+            40.0,
+            210.0,
+        );
+        body.font_size = 9.0;
+        let mut prefix = make_merge_item("Bump T", 58.0, 25.8);
+        prefix.font_size = 9.0;
+
+        let merged = merge_text_items(vec![bullet, body, prefix]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].text,
+            "• Bump Test and Calibration solution for the instrument"
+        );
+    }
+
+    #[test]
+    fn merge_items_recovers_overlaid_numeric_list_prefix() {
+        let mut bullet = make_merge_item("•", 40.0, 9.0);
+        bullet.font_size = 9.0;
+        let mut body = make_merge_item("0 smart sensor options, including PID", 40.0, 180.0);
+        body.font_size = 9.0;
+        let mut prefix = make_merge_item("2", 58.0, 5.0);
+        prefix.font_size = 9.0;
+
+        let merged = merge_text_items(vec![bullet, body, prefix]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "• 20 smart sensor options, including PID");
     }
 
     #[test]

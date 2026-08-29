@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use log::debug;
 
 use crate::structure_tree::{StructTable, StructTableRow};
-use crate::types::TextItem;
+use crate::types::{TextItem, TextLine};
 
 use super::Table;
 
@@ -19,6 +19,107 @@ struct MatchedCell {
     item_indices: Vec<usize>,
     x: Option<f32>,
     y: Option<f32>,
+}
+
+fn text_from_sorted_cell_items(cell_items: &[(usize, &TextItem)]) -> String {
+    let largest_font = cell_items
+        .iter()
+        .map(|(_, item)| item.font_size)
+        .fold(0.0, f32::max);
+    let (scripts, body): (Vec<_>, Vec<_>) = cell_items.iter().partition(|(_, item)| {
+        item.font_size < largest_font * 0.85
+            && item
+                .text
+                .trim()
+                .chars()
+                .all(|character| character.is_ascii_digit())
+    });
+    let mut lines: Vec<Vec<TextItem>> = Vec::new();
+    for (_, item) in body {
+        if let Some(line) = lines.last_mut() {
+            let baseline = line[0].y;
+            if (item.y - baseline).abs() <= 2.0 {
+                line.push((*item).clone());
+                continue;
+            }
+        }
+        lines.push(vec![(*item).clone()]);
+    }
+    for (_, script) in scripts {
+        if let Some(line) = lines.iter_mut().min_by(|left, right| {
+            (script.y - left[0].y)
+                .abs()
+                .total_cmp(&(script.y - right[0].y).abs())
+        }) {
+            line.push((*script).clone());
+        }
+    }
+    lines
+        .into_iter()
+        .map(|mut items| {
+            items.sort_by(|left, right| left.x.total_cmp(&right.x));
+            let largest_font = items.iter().map(|item| item.font_size).fold(0.0, f32::max);
+            let script_count = items
+                .iter()
+                .filter(|item| {
+                    item.font_size < largest_font * 0.85
+                        && item
+                            .text
+                            .trim()
+                            .chars()
+                            .all(|character| character.is_ascii_digit())
+                })
+                .count();
+            let y = items.first().map_or(0.0, |item| item.y);
+            let page = items.first().map_or(0, |item| item.page);
+            let text = TextLine {
+                items,
+                y,
+                page,
+                adaptive_threshold: 0.10,
+            }
+            .text();
+            reconstruct_postfixed_formula_scripts(&text, script_count)
+        })
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn reconstruct_postfixed_formula_scripts(text: &str, script_count: usize) -> String {
+    if script_count == 0 {
+        return text.to_string();
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < script_count * 2 {
+        return text.to_string();
+    }
+    let digits_start = tokens.len() - script_count;
+    let elements_start = digits_start - script_count;
+    let digits = &tokens[digits_start..];
+    let elements = &tokens[elements_start..digits_start];
+    if !digits
+        .iter()
+        .all(|token| token.chars().all(|character| character.is_ascii_digit()))
+        || !elements.iter().all(|token| {
+            let letters = token.trim_matches(|character: char| !character.is_alphabetic());
+            matches!(letters.len(), 1 | 2)
+                && letters.chars().next().is_some_and(char::is_uppercase)
+                && letters.chars().skip(1).all(char::is_lowercase)
+        })
+    {
+        return text.to_string();
+    }
+
+    let mut rebuilt = tokens[..elements_start].join(" ");
+    if !rebuilt.is_empty() {
+        rebuilt.push(' ');
+    }
+    for (element, digits) in elements.iter().zip(digits) {
+        rebuilt.push_str(element);
+        rebuilt.push_str(digits);
+    }
+    rebuilt
 }
 
 fn legacy_column_positions(
@@ -475,23 +576,14 @@ pub fn detect_tables_from_struct_tree(
                         |(_, i)| i.text.as_str(),
                     );
                 } else {
-                    cell_items.sort_by(|a, b| {
-                        b.1.y
-                            .partial_cmp(&a.1.y)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then(
-                                a.1.x
-                                    .partial_cmp(&b.1.x)
-                                    .unwrap_or(std::cmp::Ordering::Equal),
-                            )
-                    });
+                    crate::text_utils::sort_ltr_cell_items(
+                        &mut cell_items,
+                        |(_, item)| item.x,
+                        |(_, item)| item.y,
+                    );
                 }
 
-                let text: String = cell_items
-                    .iter()
-                    .map(|(_, item)| item.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let text = text_from_sorted_cell_items(&cell_items);
 
                 let item_indices = cell_items.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
                 let x = cell_items.iter().map(|(_, item)| item.x).reduce(f32::min);
@@ -604,6 +696,29 @@ mod tests {
             item_type: ItemType::Text,
             mcid,
         }
+    }
+
+    #[test]
+    fn cell_text_uses_geometric_subscript_spacing() {
+        let oxygen = make_item("O", 397.0, 438.0, 1, Some(1));
+        let mut subscript = make_item("₂", 402.0, 436.0, 1, Some(2));
+        subscript.font_size = 7.0;
+        subscript.width = 3.0;
+        let suffix = make_item(": decreasing threshold", 405.0, 438.0, 1, Some(3));
+        let items = [(0, &oxygen), (1, &subscript), (2, &suffix)];
+
+        assert_eq!(
+            text_from_sorted_cell_items(&items),
+            "O₂: decreasing threshold"
+        );
+    }
+
+    #[test]
+    fn postfixed_scripts_are_returned_to_their_formula_elements() {
+        assert_eq!(
+            reconstruct_postfixed_formula_scripts("20% LEL – 0.37 %C H 4 10", 2),
+            "20% LEL – 0.37 %C4H10"
+        );
     }
 
     #[test]

@@ -993,19 +993,24 @@ pub fn extract_structured_pages_mem(
             false,
             tables::content_width(&items),
         );
-        let (basis, detected) = if !tagged.is_empty() {
-            ("tagged", tagged)
-        } else if !rect_detected.is_empty() {
-            ("rect", rect_detected)
-        } else if !line_detected.is_empty() {
-            ("line", line_detected)
-        } else {
-            ("heuristic", heuristic)
-        };
+        let (basis, detected) = [
+            ("tagged", tagged),
+            ("rect", rect_detected),
+            ("line", line_detected),
+            ("heuristic", heuristic),
+        ]
+        .into_iter()
+        .find_map(|(basis, detected)| {
+            let useful: Vec<_> = detected
+                .into_iter()
+                .filter(|table| table.kind == tables::TableKind::Data)
+                .filter(|table| structured_table_is_useful(table, basis))
+                .collect();
+            (!useful.is_empty()).then_some((basis, useful))
+        })
+        .unwrap_or(("heuristic", Vec::new()));
         let tables: Vec<StructuredTable> = detected
             .into_iter()
-            .filter(|table| table.kind == tables::TableKind::Data)
-            .filter(|table| structured_table_is_useful(table, basis))
             .map(|table| StructuredTable {
                 basis: basis.to_string(),
                 columns: table.columns,

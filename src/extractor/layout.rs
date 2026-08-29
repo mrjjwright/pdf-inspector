@@ -2091,21 +2091,22 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
             .cloned()
             .collect();
         let columns = detect_columns(&page_items, page, false);
-        let columns = match repeated_parallel_text_regions(&page_items) {
-            Some(repeated) if repeated.len() > columns.len() => repeated,
-            _ => columns,
+        let repeated = repeated_parallel_text_regions(&page_items);
+        let aligned_panels = aligned_parallel_panel_regions(&page_items);
+        let has_aligned_panels = aligned_panels.is_some();
+        let columns = if let Some(aligned) = aligned_panels {
+            aligned
+        } else if let Some(wide_pair) = widely_separated_repeated_regions(&page_items) {
+            wide_pair
+        } else {
+            match repeated {
+                Some(repeated) if repeated.len() == 2 => repeated,
+                _ => columns,
+            }
         };
-        // A hanging list creates several strong left edges: bullet, first-line
-        // text, and wrapped-line text. Those are indents within one reading
-        // flow, not page columns. When repeated bullets share one x position
-        // and the list text spans most of the page text width, preserve normal
-        // top-to-bottom line order for paragraph inference.
         let columns = if columns.len() > 1
-            && page_items
-                .iter()
-                .filter(|item| matches!(item.text.trim(), "•" | "●" | "▪"))
-                .count()
-                >= 2
+            && !has_aligned_panels
+            && !paragraph_columns_share_vertical_band(&page_items, &columns)
         {
             let left = page_items
                 .iter()
@@ -2115,12 +2116,47 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
                 .iter()
                 .map(|item| item.x + effective_width(item))
                 .fold(f32::MIN, f32::max);
-            let page_text_width = right - left;
-            let wide_list_lines = page_items.iter().filter(|item| {
+            vec![ColumnRegion {
+                x_min: left,
+                x_max: right,
+            }]
+        } else {
+            columns
+        };
+        // A hanging list creates several strong left edges: bullet, first-line
+        // text, and wrapped-line text. Those are indents within one reading
+        // flow, not page columns. When repeated bullets share one x position
+        // and the list text spans most of the page text width, preserve normal
+        // top-to-bottom line order for paragraph inference.
+        let columns = if !has_aligned_panels
+            && columns.len() > 1
+            && page_items
+                .iter()
+                .filter(|item| matches!(item.text.trim(), "•" | "●" | "▪"))
+                .count()
+                >= 2
+        {
+            let bullets: Vec<&TextItem> = page_items
+                .iter()
+                .filter(|item| matches!(item.text.trim(), "•" | "●" | "▪"))
+                .collect();
+            let left = page_items
+                .iter()
+                .map(|item| item.x)
+                .fold(f32::MAX, f32::min);
+            let right = page_items
+                .iter()
+                .map(|item| item.x + effective_width(item))
+                .fold(f32::MIN, f32::max);
+            let paired_list_lines = page_items.iter().filter(|item| {
                 !matches!(item.text.trim(), "•" | "●" | "▪")
-                    && effective_width(item) >= page_text_width * 0.55
+                    && bullets.iter().any(|bullet| {
+                        (item.y - bullet.y).abs() <= bullet.font_size.max(item.font_size) * 0.6
+                            && item.x > bullet.x
+                            && item.x - bullet.x <= bullet.font_size.max(1.0) * 3.0
+                    })
             });
-            if wide_list_lines.count() >= 2 {
+            if paired_list_lines.count() >= 2 {
                 vec![ColumnRegion {
                     x_min: left,
                     x_max: right,
@@ -2139,16 +2175,10 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
         let mut spanning_items = Vec::new();
         let mut column_items = Vec::new();
         for item in &page_items {
-            let continues_spanning = paragraph_item_continues_true_spanning_flow(
-                item,
-                &page_items,
-                &columns,
-            );
-            let inline_with_spanning = paragraph_item_is_inline_with_true_spanning_flow(
-                item,
-                &page_items,
-                &columns,
-            );
+            let continues_spanning =
+                paragraph_item_continues_true_spanning_flow(item, &page_items, &columns);
+            let inline_with_spanning =
+                paragraph_item_is_inline_with_true_spanning_flow(item, &page_items, &columns);
             if (spans_multiple_columns(item, &columns)
                 && (!paragraph_item_starts_repeated_flow(item, &page_items)
                     || paragraph_item_is_true_spanning_flow(item, &page_items, &columns)))
@@ -2197,6 +2227,148 @@ pub(crate) fn group_into_paragraph_flows_preserving_all_text(
     result
 }
 
+fn paragraph_columns_share_vertical_band(items: &[TextItem], columns: &[ColumnRegion]) -> bool {
+    let mut ranges: Vec<Option<(f32, f32)>> = vec![None; columns.len()];
+    for item in items {
+        if spans_multiple_columns(item, columns) {
+            continue;
+        }
+        let index = paragraph_flow_column_index(item, columns);
+        let bottom = item.y;
+        let top = item.y + item.height;
+        ranges[index] = Some(match ranges[index] {
+            Some((current_bottom, current_top)) => {
+                (current_bottom.min(bottom), current_top.max(top))
+            }
+            None => (bottom, top),
+        });
+    }
+    ranges.windows(2).all(|pair| {
+        let (Some((left_bottom, left_top)), Some((right_bottom, right_top))) = (pair[0], pair[1])
+        else {
+            return false;
+        };
+        left_top.min(right_top) > left_bottom.max(right_bottom)
+    })
+}
+
+fn aligned_parallel_panel_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
+    let page_left = items.iter().map(|item| item.x).fold(f32::MAX, f32::min);
+    let page_right = items
+        .iter()
+        .map(|item| item.x + effective_width(item))
+        .fold(f32::MIN, f32::max);
+    let page_width = page_right - page_left;
+    let minimum_separation = page_width * 0.1;
+    let mut best: Vec<&TextItem> = Vec::new();
+    for anchor in items {
+        let mut row: Vec<&TextItem> = items
+            .iter()
+            .filter(|item| {
+                (item.y - anchor.y).abs() <= item.font_size.max(anchor.font_size).max(1.0) * 0.25
+                    && effective_width(item) >= item.font_size.max(1.0) * 8.0
+            })
+            .collect();
+        row.sort_by(|left, right| left.x.total_cmp(&right.x));
+        row.dedup_by(|left, right| (left.x - right.x).abs() < minimum_separation);
+        if row.len() >= 3 && row.len() > best.len() {
+            best = row;
+        }
+    }
+    if best.len() < 3 {
+        return None;
+    }
+    let splits: Vec<f32> = best
+        .windows(2)
+        .map(|pair| (pair[0].x + effective_width(pair[0]) + pair[1].x) / 2.0)
+        .collect();
+    Some(
+        best.iter()
+            .enumerate()
+            .map(|(index, _)| ColumnRegion {
+                x_min: if index == 0 {
+                    page_left
+                } else {
+                    splits[index - 1]
+                },
+                x_max: if index + 1 == best.len() {
+                    page_right
+                } else {
+                    splits[index]
+                },
+            })
+            .collect(),
+    )
+}
+
+fn widely_separated_repeated_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
+    let page_left = items.iter().map(|item| item.x).fold(f32::MAX, f32::min);
+    let page_right = items
+        .iter()
+        .map(|item| item.x + effective_width(item))
+        .fold(f32::MIN, f32::max);
+    let page_width = page_right - page_left;
+    let font_size = items
+        .iter()
+        .map(|item| item.font_size)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .min_by(f32::total_cmp)
+        .unwrap_or(10.0);
+    let mut clusters: Vec<Vec<&TextItem>> = Vec::new();
+    for item in items {
+        if let Some(cluster) = clusters.iter_mut().find(|cluster| {
+            let x = cluster.iter().map(|member| member.x).sum::<f32>() / cluster.len() as f32;
+            (item.x - x).abs() <= font_size * 1.5
+        }) {
+            cluster.push(item);
+        } else {
+            clusters.push(vec![item]);
+        }
+    }
+    clusters.retain(|cluster| cluster.len() >= 3);
+    let mut best: Option<(&Vec<&TextItem>, &Vec<&TextItem>)> = None;
+    let mut best_score = 0usize;
+    for (index, left) in clusters.iter().enumerate() {
+        for right in clusters.iter().skip(index + 1) {
+            let left_x = left.iter().map(|item| item.x).sum::<f32>() / left.len() as f32;
+            let right_x = right.iter().map(|item| item.x).sum::<f32>() / right.len() as f32;
+            if (right_x - left_x).abs() < page_width * 0.35 {
+                continue;
+            }
+            let left_bottom = left.iter().map(|item| item.y).fold(f32::MAX, f32::min);
+            let left_top = left.iter().map(|item| item.y).fold(f32::MIN, f32::max);
+            let right_bottom = right.iter().map(|item| item.y).fold(f32::MAX, f32::min);
+            let right_top = right.iter().map(|item| item.y).fold(f32::MIN, f32::max);
+            if left_top.min(right_top) >= left_bottom.max(right_bottom) {
+                let score = left.len() + right.len();
+                if score > best_score {
+                    best = Some((left, right));
+                    best_score = score;
+                }
+            }
+        }
+    }
+    let (left, right) = best?;
+    let left_x = left.iter().map(|item| item.x).sum::<f32>() / left.len() as f32;
+    let right_x = right.iter().map(|item| item.x).sum::<f32>() / right.len() as f32;
+    let left_content_right = left
+        .iter()
+        .map(|item| item.x + effective_width(item))
+        .filter(|item_right| *item_right < right_x)
+        .fold(left_x, f32::max);
+    let split = (left_content_right + right_x) / 2.0;
+    Some(vec![
+        ColumnRegion {
+            x_min: page_left,
+            x_max: split,
+        },
+        ColumnRegion {
+            x_min: split,
+            x_max: page_right,
+        },
+    ])
+}
+
 /// A repeated left edge is paragraph-flow evidence stronger than an item's
 /// width. A justified line can reach across an overly narrow detected region;
 /// its wrapped lines show which flow it actually belongs to.
@@ -2205,8 +2377,7 @@ fn paragraph_item_starts_repeated_flow(item: &TextItem, items: &[TextItem]) -> b
         .iter()
         .filter(|other| {
             other.page == item.page
-                && (other.x - item.x).abs()
-                    <= item.font_size.max(other.font_size).max(1.0) * 0.5
+                && (other.x - item.x).abs() <= item.font_size.max(other.font_size).max(1.0) * 0.5
         })
         .take(2)
         .count()
@@ -2224,10 +2395,7 @@ fn paragraph_item_is_true_spanning_flow(
 ) -> bool {
     let item_left = item.x;
     let item_right = item.x + effective_width(item);
-    let overlap_count = columns
-        .iter()
-        .filter(|column| item_right > column.x_min && item_left < column.x_max)
-        .count();
+    let overlap_count = paragraph_item_column_overlap_count(item, columns);
     if overlap_count >= 3 {
         return true;
     }
@@ -2239,9 +2407,19 @@ fn paragraph_item_is_true_spanning_flow(
         }
         let other_left = other.x;
         let other_right = other.x + effective_width(other);
-        (other_left - item_right).abs() <= gap_tolerance
-            || (item_left - other_right).abs() <= gap_tolerance
+        let adjacent = (other_left - item_right).abs() <= gap_tolerance
+            || (item_left - other_right).abs() <= gap_tolerance;
+        adjacent && (overlap_count >= 2 || paragraph_item_column_overlap_count(other, columns) >= 2)
     })
+}
+
+fn paragraph_item_column_overlap_count(item: &TextItem, columns: &[ColumnRegion]) -> usize {
+    let item_left = item.x;
+    let item_right = item.x + effective_width(item);
+    columns
+        .iter()
+        .filter(|column| item_right > column.x_min && item_left < column.x_max)
+        .count()
 }
 
 fn paragraph_item_continues_true_spanning_flow(
@@ -2260,7 +2438,10 @@ fn paragraph_item_continues_true_spanning_flow(
         let line_gap = previous.y - item.y;
         let max_line_gap = item.font_size.max(previous.font_size).max(1.0) * 1.5;
         line_gap <= max_line_gap
-            && !matches!(previous.text.trim_end().chars().last(), Some('.' | '?' | '!' | ':'))
+            && !matches!(
+                previous.text.trim_end().chars().last(),
+                Some('.' | '?' | '!' | ':')
+            )
             && paragraph_item_is_true_spanning_flow(previous, items, columns)
     })
 }
@@ -2316,10 +2497,8 @@ fn paragraph_flow_column_index(item: &TextItem, columns: &[ColumnRegion]) -> usi
         .iter()
         .enumerate()
         .max_by(|(_, left), (_, right)| {
-            let left_overlap =
-                (item_right.min(left.x_max) - item.x.max(left.x_min)).max(0.0);
-            let right_overlap =
-                (item_right.min(right.x_max) - item.x.max(right.x_min)).max(0.0);
+            let left_overlap = (item_right.min(left.x_max) - item.x.max(left.x_min)).max(0.0);
+            let right_overlap = (item_right.min(right.x_max) - item.x.max(right.x_min)).max(0.0);
             left_overlap.total_cmp(&right_overlap)
         })
         .map(|(index, _)| index)
@@ -2327,39 +2506,92 @@ fn paragraph_flow_column_index(item: &TextItem, columns: &[ColumnRegion]) -> usi
 }
 
 fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
-    const X_TOLERANCE: f32 = 18.0;
-    const MIN_SEPARATION: f32 = 70.0;
+    let typical_font_size = items
+        .iter()
+        .map(|item| item.font_size)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .min_by(f32::total_cmp)
+        .unwrap_or(10.0);
+    let half_band = typical_font_size * 8.0;
+    let mut best: Option<Vec<ColumnRegion>> = None;
+    for center in items.iter().map(|item| item.y) {
+        let band: Vec<TextItem> = items
+            .iter()
+            .filter(|item| (item.y - center).abs() <= half_band)
+            .cloned()
+            .collect();
+        let Some(candidate) = repeated_parallel_text_regions_in_band(&band) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|current| candidate.len() > current.len())
+        {
+            best = Some(candidate);
+        }
+    }
+    best.or_else(|| repeated_parallel_text_regions_in_band(items))
+}
+
+fn repeated_parallel_text_regions_in_band(items: &[TextItem]) -> Option<Vec<ColumnRegion>> {
+    let page_left = items.iter().map(|item| item.x).fold(f32::MAX, f32::min);
+    let page_right = items
+        .iter()
+        .map(|item| item.x + effective_width(item))
+        .fold(f32::MIN, f32::max);
+    let page_width = page_right - page_left;
+    let typical_font_size = items
+        .iter()
+        .map(|item| item.font_size)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .min_by(f32::total_cmp)
+        .unwrap_or(10.0);
+    let x_tolerance = typical_font_size * 1.8;
+    let minimum_separation = page_width * 0.12;
     let mut clusters: Vec<Vec<&TextItem>> = Vec::new();
     let mut ordered: Vec<&TextItem> = items
         .iter()
-        .filter(|item| !item.text.trim().is_empty())
+        .filter(|item| !item.text.trim().is_empty() && effective_width(item) < page_width * 0.75)
         .collect();
     ordered.sort_by(|left, right| left.x.total_cmp(&right.x));
     for item in ordered {
         if let Some(cluster) = clusters.iter_mut().find(|cluster| {
             let anchor = cluster.iter().map(|member| member.x).sum::<f32>() / cluster.len() as f32;
-            (item.x - anchor).abs() <= X_TOLERANCE
+            (item.x - anchor).abs() <= x_tolerance
         }) {
             cluster.push(item);
         } else {
             clusters.push(vec![item]);
         }
     }
-    clusters.retain(|cluster| cluster.len() >= 2);
+    clusters.retain(|cluster| cluster.len() >= 3);
     if clusters.len() < 2 {
         return None;
     }
     clusters.sort_by(|left, right| left[0].x.total_cmp(&right[0].x));
+    let mut separated: Vec<Vec<&TextItem>> = Vec::new();
+    for cluster in clusters {
+        let anchor = cluster.iter().map(|item| item.x).sum::<f32>() / cluster.len() as f32;
+        if let Some(previous) = separated.last_mut() {
+            let previous_anchor =
+                previous.iter().map(|item| item.x).sum::<f32>() / previous.len() as f32;
+            if anchor - previous_anchor < minimum_separation {
+                if cluster.len() > previous.len() {
+                    *previous = cluster;
+                }
+                continue;
+            }
+        }
+        separated.push(cluster);
+    }
+    let clusters = separated;
+    if clusters.len() < 2 {
+        return None;
+    }
     let anchors: Vec<f32> = clusters
         .iter()
         .map(|cluster| cluster.iter().map(|item| item.x).sum::<f32>() / cluster.len() as f32)
         .collect();
-    if anchors
-        .windows(2)
-        .any(|pair| pair[1] - pair[0] < MIN_SEPARATION)
-    {
-        return None;
-    }
     let ranges: Vec<(f32, f32)> = clusters
         .iter()
         .map(|cluster| {
@@ -2374,11 +2606,6 @@ fn repeated_parallel_text_regions(items: &[TextItem]) -> Option<Vec<ColumnRegion
     if common_top < common_bottom {
         return None;
     }
-    let page_left = items.iter().map(|item| item.x).fold(f32::MAX, f32::min);
-    let page_right = items
-        .iter()
-        .map(|item| item.x + effective_width(item))
-        .fold(f32::MIN, f32::max);
     let splits: Vec<f32> = clusters
         .windows(2)
         .map(|pair| {
@@ -3392,7 +3619,6 @@ fn group_single_column(items: Vec<TextItem>, adaptive_threshold: f32) -> Vec<Tex
     lines
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4346,9 +4572,18 @@ mod tests {
     #[test]
     fn paragraph_flow_preserves_page_wide_and_inline_split_spanning_lines() {
         let columns = vec![
-            ColumnRegion { x_min: 36.0, x_max: 330.0 },
-            ColumnRegion { x_min: 330.0, x_max: 376.0 },
-            ColumnRegion { x_min: 376.0, x_max: 562.0 },
+            ColumnRegion {
+                x_min: 36.0,
+                x_max: 330.0,
+            },
+            ColumnRegion {
+                x_min: 330.0,
+                x_max: 376.0,
+            },
+            ColumnRegion {
+                x_min: 376.0,
+                x_max: 562.0,
+            },
         ];
         let mut page_wide = make_item(1, 36.0, 700.0, "page-wide line");
         page_wide.width = 526.0;
@@ -4384,7 +4619,11 @@ mod tests {
         subscript.width = 5.0;
         assert!(paragraph_item_is_inline_with_true_spanning_flow(
             &subscript,
-            &[base, subscript.clone(), make_item(1, 365.0, 728.0, "continuation")],
+            &[
+                base,
+                subscript.clone(),
+                make_item(1, 365.0, 728.0, "continuation")
+            ],
             &columns
         ));
     }

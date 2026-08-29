@@ -101,6 +101,30 @@ fn test_structured_pages_exposes_native_table_evidence() {
         .item_indices
         .iter()
         .all(|&i| (i as usize) < page.items.len()));
+    let expected_rows: Vec<String> = table
+        .cells
+        .iter()
+        .filter_map(|row| {
+            let text = row
+                .iter()
+                .map(|cell| cell.trim())
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join("\t");
+            (!text.is_empty()).then_some(text)
+        })
+        .collect();
+    let row_blocks: Vec<&str> = page
+        .blocks
+        .iter()
+        .filter(|block| block.kind == "tableRow")
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(
+        row_blocks,
+        expected_rows.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert!(row_blocks.iter().all(|row| !row.contains('|')));
 }
 
 #[test]
@@ -129,6 +153,177 @@ fn test_structured_pages_preserves_formula_text() {
         text.contains("CO") && text.contains('2'),
         "formula characters must survive: {text}"
     );
+}
+
+#[test]
+fn test_structured_pages_keep_stacked_bullets_separate() {
+    let buf = make_text_pdf(
+        "BT /F1 10 Tf 36 720 Td (• Either conducted directly via a cable) Tj 0 -12 Td (• Or amplified and converted to a 4-20 mA signal) Tj 0 -12 Td (• And sent to the central unit) Tj ET",
+        "0 0 612 792",
+    );
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let text: Vec<&str> = result.pages[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "• Either conducted directly via a cable",
+            "• Or amplified and converted to a 4-20 mA signal",
+            "• And sent to the central unit",
+        ]
+    );
+    assert!(result.pages[0]
+        .blocks
+        .iter()
+        .all(|block| block.kind == "list"));
+}
+
+fn teledyne_ps500_blocks(fixture: &str) -> Vec<pdf_inspector::StructuredBlock> {
+    let buf = std::fs::read(fixture).expect("Teledyne regression PDF");
+    let result = extract_structured_pages_mem(&buf, Some(&[3])).expect("structured extraction");
+    result
+        .pages
+        .into_iter()
+        .next()
+        .expect("Teledyne page 4")
+        .blocks
+}
+
+fn teledyne_ps500_list<'a>(
+    blocks: &'a [pdf_inspector::StructuredBlock],
+    body_prefix: &str,
+) -> Vec<&'a str> {
+    let heading = blocks
+        .iter()
+        .position(|block| block.text.trim() == "PS500")
+        .expect("PS500 heading");
+    let body = blocks[heading + 1..]
+        .iter()
+        .position(|block| block.text.starts_with(body_prefix))
+        .map(|index| heading + 1 + index)
+        .expect("PS500 body");
+    blocks[heading + 1..body]
+        .iter()
+        .filter(|block| block.kind == "list")
+        .map(|block| block.text.as_str())
+        .collect()
+}
+
+#[test]
+fn test_teledyne_portable_english_preserves_ps500_bullet_list() {
+    let blocks = teledyne_ps500_blocks("tests/fixtures/teledyne-portable-english.pdf");
+    let list = teledyne_ps500_list(&blocks, "The PS500 can be configured");
+    assert_eq!(
+        list,
+        [
+            "• 20 “plug-and-play” smart sensor options, including PID",
+            "• Internal pump (optional)",
+            "• Alkaline, Fast Charge and Long Duration battery packs available",
+            "• Flexible configuration to suit all applications",
+            "• Datalogging of all events for effective data management",
+            "• Easy use, maintenance and calibration",
+        ]
+    );
+}
+
+#[test]
+fn test_teledyne_portable_german_preserves_ps500_bullet_list() {
+    let blocks = teledyne_ps500_blocks("tests/fixtures/teledyne-portable-german.pdf");
+    let list = teledyne_ps500_list(&blocks, "Der PS500 kann mit seinen");
+    assert_eq!(
+        list,
+        [
+            "• 20 intelligente Plug-and-Play-Sensoroptionen, einschließlich PID",
+            "• Interne Pumpe (optional)",
+            "• Alkaline, Fast Charge und Long Duration Akkus erhältlich",
+            "• Flexible Konfiguration für alle Anwendungen",
+            "• Datenprotokollierung aller Ereignisse für ein effektives Datenmanagement",
+            "• Einfache Verwendung, Wartung und Kalibrierung",
+        ]
+    );
+}
+
+#[test]
+fn test_teledyne_mx16_flyer_keeps_formula_digits_with_their_gases() {
+    let buf = std::fs::read("tests/fixtures/teledyne-mx16-flyer-french.pdf")
+        .expect("Teledyne MX16 regression PDF");
+    let result = extract_structured_pages_mem(&buf, Some(&[0])).expect("structured extraction");
+    let text = result.pages[0]
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(text.contains("O2, CO2, CH₄, GPL"), "{text}");
+    assert!(text.contains("ou H₂."), "{text}");
+    assert!(!text.contains("CO 2"), "{text}");
+    assert!(!text.contains("\t|\t"), "{text}");
+}
+
+#[test]
+fn test_teledyne_gd10p_brochure_keeps_each_feature_with_its_bullet() {
+    let buf = std::fs::read("tests/fixtures/teledyne-gd10p-brochure-english.pdf")
+        .expect("Teledyne GD10P regression PDF");
+    let result = extract_structured_pages_mem(&buf, Some(&[0])).expect("structured extraction");
+    let lists: Vec<&str> = result.pages[0]
+        .blocks
+        .iter()
+        .filter(|block| block.kind == "list")
+        .map(|block| block.text.as_str())
+        .collect();
+
+    assert_eq!(
+        lists,
+        [
+            "• 5 years warranty",
+            "• 15 years warranty semiconductor IR source (Simtronics patent)",
+            "• Zero maintenance",
+            "• Response Time T90 < 1.0 s",
+            "• SIL 2 SC3 High Demand certified",
+            "• Early dirty optics warning for improved preventative maintenance",
+        ]
+    );
+}
+
+#[test]
+fn test_teledyne_bm25_manual_keeps_gas_table_as_separate_rows() {
+    let buf = std::fs::read("tests/fixtures/teledyne-bm25-manual-french.pdf")
+        .expect("Teledyne BM25 regression PDF");
+    let result = extract_structured_pages_mem(&buf, Some(&[42])).expect("structured extraction");
+    let blocks = &result.pages[0].blocks;
+    let table_rows: Vec<&str> = blocks
+        .iter()
+        .filter(|block| block.kind == "tableRow")
+        .map(|block| block.text.as_str())
+        .collect();
+
+    assert!(
+        table_rows.iter().any(|row| row.contains("Acétone")),
+        "{table_rows:?}"
+    );
+    assert!(
+        table_rows.iter().any(|row| row.contains("Xylène")),
+        "{table_rows:?}"
+    );
+    assert!(!blocks.iter().any(|block| {
+        block.kind == "paragraph" && block.text.contains("Acétone") && block.text.contains("Xylène")
+    }));
+}
+
+#[test]
+fn test_structured_pages_keep_formula_subscripts() {
+    let buf = make_text_pdf(
+        "BT /F1 12 Tf 1 0 0 1 72 720 Tm (CO) Tj /F1 8 Tf 1 0 0 1 88 717 Tm (2) Tj /F1 12 Tf 1 0 0 1 94 720 Tm ( and H) Tj /F1 8 Tf 1 0 0 1 130 717 Tm (2) Tj /F1 12 Tf 1 0 0 1 136 720 Tm (S) Tj ET",
+        "0 0 612 792",
+    );
+    let result = extract_structured_pages_mem(&buf, None).expect("structured extraction");
+    let blocks = &result.pages[0].blocks;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].text, "CO₂ and H₂S");
 }
 
 fn make_recurring_contextual_folio_pdf() -> Vec<u8> {
@@ -4290,6 +4485,24 @@ fn test_extract_text_with_positions_emits_image_bboxes() {
     // text field carries the legacy `[Image: <resource-name>]` form that
     // the markdown emitter already knows how to parse.
     assert_eq!(img.text, "[Image: Im0]");
+}
+
+#[test]
+fn test_structured_pages_preserve_image_items_without_content_blocks() {
+    let pdf = make_pdf_with_image([200.0, 0.0, 0.0, 100.0, 50.0, 600.0]);
+    let result = extract_structured_pages_mem(&pdf, None).expect("structured extraction");
+    let page = &result.pages[0];
+    let image = page
+        .items
+        .iter()
+        .find(|item| matches!(item.item_type, ItemType::Image))
+        .expect("raw image evidence");
+
+    assert_eq!(image.text, "[Image: Im0]");
+    assert!(page
+        .blocks
+        .iter()
+        .all(|block| !block.text.contains("[Image:")));
 }
 
 #[test]

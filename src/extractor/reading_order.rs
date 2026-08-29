@@ -278,7 +278,10 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
                 {
                     return None;
                 }
-                Some(((left.x + effective_width(left) + right.x) / 2.0, (left.y + right.y) / 2.0))
+                Some((
+                    (left.x + effective_width(left) + right.x) / 2.0,
+                    (left.y + right.y) / 2.0,
+                ))
             })
         })
         .collect();
@@ -304,9 +307,21 @@ fn repeated_gutter_flow(items: &[TextItem], x_min: f32, x_max: f32) -> Option<Co
         return None;
     }
     let split_x = run.iter().map(|entry| entry.0).sum::<f32>() / run.len() as f32;
-    let y_top = run.iter().map(|entry| entry.1).fold(f32::NEG_INFINITY, f32::max) + 12.0;
-    let y_bottom = run.iter().map(|entry| entry.1).fold(f32::INFINITY, f32::min) - 12.0;
-    Some(ColumnFlowBand { split_x, y_bottom, y_top })
+    let y_top = run
+        .iter()
+        .map(|entry| entry.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        + 12.0;
+    let y_bottom = run
+        .iter()
+        .map(|entry| entry.1)
+        .fold(f32::INFINITY, f32::min)
+        - 12.0;
+    Some(ColumnFlowBand {
+        split_x,
+        y_bottom,
+        y_top,
+    })
 }
 
 fn paired_column_images(
